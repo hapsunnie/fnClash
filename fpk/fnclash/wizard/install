@@ -1,0 +1,29 @@
+[
+  {
+    "stepTitle": "Clash 代理",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "本应用在 NAS 上跑 Clash(Mihomo) 内核，替代原来的 Docker 部署方式：不用装 Docker、不用 compose，装完在桌面「Clash 代理」里填一条订阅就能用。"
+      },
+      {
+        "type": "tips",
+        "helpText": "安装动作仅限：落位程序到 /usr/local/fnclash、写 /etc/fnclash/fnclash.conf、在 /var/lib/fnclash 放配置与面板、注册自有的 fnclash.service 与动作队列。不触碰存储空间里的任何数据。"
+      },
+      {
+        "type": "radio",
+        "field": "wizard_tun",
+        "label": "TUN 接管本机流量",
+        "initValue": "off",
+        "options": [
+          { "label": "关闭（推荐，仅提供 7890 代理端口）", "value": "off" },
+          { "label": "开启（接管本机流量也走代理）", "value": "on" }
+        ]
+      },
+      {
+        "type": "tips",
+        "helpText": "关闭时，局域网设备把 HTTP/SOCKS 代理指向「NAS 地址:7890」即可；开启后 NAS 自身出网也走代理（需要 root 与 /dev/net/tun，通常都满足）。装完可在应用设置或应用页面里随时切换。"
+      }
+    ]
+  }
+]

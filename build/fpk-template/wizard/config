@@ -1,0 +1,21 @@
+[
+  {
+    "stepTitle": "Clash 代理设置",
+    "items": [
+      {
+        "type": "radio",
+        "field": "wizard_tun",
+        "label": "TUN 接管本机流量",
+        "initValue": "off",
+        "options": [
+          { "label": "关闭（仅提供 7890 代理端口）", "value": "off" },
+          { "label": "开启（本机流量也走代理）", "value": "on" }
+        ]
+      },
+      {
+        "type": "tips",
+        "helpText": "保存后立即重写内核配置并重启服务。订阅地址、代理端口、面板密码都不在这一页，请在桌面「Clash 代理」页面里设置。"
+      }
+    ]
+  }
+]

@@ -1,0 +1,12 @@
+{
+  ".url": {
+    "fnclash.Application": {
+      "title": "Clash 代理",
+      "icon": "images/icon-{0}.png",
+      "type": "iframe",
+      "protocol": "http",
+      "url": "/cgi/ThirdParty/fnclash/index.cgi/",
+      "allUsers": true
+    }
+  }
+}

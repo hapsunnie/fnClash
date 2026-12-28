@@ -1,0 +1,9 @@
+[Unit]
+Description=fnclash action trigger (watch request queue)
+
+[Path]
+PathExistsGlob=/var/lib/fnclash/action/q/*.req
+Unit=fnclash-action.service
+
+[Install]
+WantedBy=multi-user.target

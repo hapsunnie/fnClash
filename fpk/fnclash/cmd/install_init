@@ -1,0 +1,27 @@
+#!/bin/bash
+# fnclash · 安装前预检
+
+echo "fnclash preflight: arch=$(uname -m) kernel=$(uname -r)"
+
+case "$(uname -m)" in
+    x86_64|amd64|aarch64|arm64) ;;
+    *) echo "[!] 当前架构 $(uname -m) 不在 x86_64/arm64 之列，继续但不受支持" ;;
+esac
+
+if ! command -v systemctl >/dev/null 2>&1; then
+    echo "[x] 未检测到 systemd，无法继续"
+    exit 1
+fi
+
+if ! command -v curl >/dev/null 2>&1; then
+    echo "[!] 未检测到 curl：订阅拉取与内核在线更新将不可用"
+fi
+
+# 端口占用只提示不阻断：由用户决定是否改端口
+for p in 7890 9090; do
+    if command -v ss >/dev/null 2>&1 && ss -lnt 2>/dev/null | grep -q ":$p "; then
+        echo "[!] 端口 $p 已被占用，装完可在应用设置或页面里改成别的端口"
+    fi
+done
+
+exit 0

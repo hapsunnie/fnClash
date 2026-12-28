@@ -1,0 +1,8 @@
+[Unit]
+Description=fnclash action drainer (runs queued requests as root)
+After=fnclash.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/fnclash/bin/fnclash action-drain
+TimeoutStartSec=900

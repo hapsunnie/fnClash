@@ -1,0 +1,10 @@
+#!/bin/bash
+# fnclash · 卸载前：停自有单元，避免卸载过程中被拉起
+
+systemctl disable --now fnclash-action.path 2>/dev/null
+systemctl disable --now fnclash.service 2>/dev/null
+systemctl stop fnclash-action.service 2>/dev/null
+# 停止兜底：兜底单元若在运行，卸载后二进制已删而进程仍占着代理端口
+systemctl stop fnclash-fallback.service 2>/dev/null
+
+exit 0

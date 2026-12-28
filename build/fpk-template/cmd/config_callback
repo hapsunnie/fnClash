@@ -1,0 +1,14 @@
+#!/bin/bash
+# fnclash · 配置向导提交后：把 TUN 开关写进 /etc/fnclash/fnclash.conf 并应用
+
+v="${wizard_tun:-off}"
+case "$v" in
+    on|ON|On|yes|YES|Yes|true|TRUE|True|1) mode=on ;;
+    *) mode=off ;;
+esac
+
+if [ -x /usr/local/fnclash/bin/fnclash ]; then
+    /usr/local/fnclash/bin/fnclash tun "$mode" >/dev/null 2>&1
+fi
+
+exit 0

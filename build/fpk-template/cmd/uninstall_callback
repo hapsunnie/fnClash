@@ -1,0 +1,25 @@
+#!/bin/bash
+# fnclash · 卸载完成：撤程序与自有单元，保留订阅与选点记录
+
+VAR="${TRIM_PKGVAR:-/tmp}"
+mkdir -p "$VAR" 2>/dev/null
+LOG="$VAR/uninstall.log"
+
+{
+    echo "== $(date '+%F %T') uninstall_callback"
+
+    if [ -x /usr/local/fnclash/bin/fnclash ]; then
+        /usr/local/fnclash/bin/fnclash uninstall
+    else
+        systemctl disable --now fnclash-action.path 2>/dev/null
+        systemctl stop fnclash-fallback.service 2>/dev/null
+        systemctl stop fnclash-action.service 2>/dev/null
+        systemctl disable --now fnclash.service 2>/dev/null
+        rm -f /etc/systemd/system/fnclash.service /etc/systemd/system/fnclash-action.service /etc/systemd/system/fnclash-action.path /etc/systemd/system/fnclash-fallback.service
+        systemctl daemon-reload 2>/dev/null
+        rm -rf /usr/local/fnclash /etc/fnclash
+        echo "[!] 未找到控制脚本，已按已知路径做最小清理（保留 /var/lib/fnclash 用户数据）"
+    fi
+} >>"$LOG" 2>&1
+
+exit 0

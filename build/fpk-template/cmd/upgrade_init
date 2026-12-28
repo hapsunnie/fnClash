@@ -1,0 +1,7 @@
+#!/bin/bash
+# fnclash · 升级前：停动作队列与内核，避免升级过程中被 path 单元重新拉起
+
+systemctl stop fnclash-action.path 2>/dev/null
+systemctl stop fnclash.service 2>/dev/null
+
+exit 0

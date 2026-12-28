@@ -1,0 +1,30 @@
+#!/bin/bash
+# fnclash · 升级完成：刷新程序与单元，保留 /etc/fnclash/fnclash.conf 与订阅数据
+
+VAR="${TRIM_PKGVAR:-/tmp}"
+mkdir -p "$VAR" 2>/dev/null
+LOG="$VAR/upgrade.log"
+
+{
+    echo "== $(date '+%F %T') upgrade_callback"
+
+    if [ -n "${TRIM_APPDEST:-}" ] && [ -d "$TRIM_APPDEST" ]; then
+        chmod +x "$TRIM_APPDEST/bin/fnclash" 2>/dev/null
+        chmod +x "$TRIM_APPDEST/ui/index.cgi" 2>/dev/null
+        chmod +x "$TRIM_APPDEST/core/mihomo" 2>/dev/null
+        mkdir -p "$TRIM_APPDEST/systemd"
+        for u in fnclash.service fnclash-action.service fnclash-action.path fnclash-fallback.service; do
+            [ -f "$TRIM_APPDEST/systemd/$u" ] && cp -f "$TRIM_APPDEST/systemd/$u" /etc/systemd/system/
+        done
+        "$TRIM_APPDEST/bin/fnclash" __install
+        rc=$?
+    else
+        echo "[x] TRIM_APPDEST 未提供，跳过落位"
+        rc=1
+    fi
+
+    echo "== __install rc=$rc"
+    exit $rc
+} 2>&1 | tee -a "$LOG"
+
+exit ${PIPESTATUS[0]}

@@ -1,0 +1,35 @@
+#!/bin/bash
+# fnclash · 运行状态检查（ctl_stop=true：应用中心据此显示运行状态与「打开」）
+# status: 0 = 运行中, 3 = 未运行
+# 边界：start/stop 只碰本应用自有单元 fnclash.service 与动作队列，不动系统其它服务
+
+STATE_DIR=/var/lib/fnclash
+case "$1" in
+status)
+    if [ -f "$STATE_DIR/enabled" ] && systemctl is-active --quiet fnclash.service 2>/dev/null; then
+        exit 0
+    fi
+    exit 3
+    ;;
+start)
+    # 走控制脚本：它会先撤掉停止兜底再起主服务（两个单元抢同一个代理端口）
+    if [ -x /usr/local/fnclash/bin/fnclash ]; then
+        /usr/local/fnclash/bin/fnclash start >/dev/null 2>&1
+    else
+        systemctl start fnclash.service 2>/dev/null
+    fi
+    exit 0
+    ;;
+stop)
+    # 走控制脚本：停主服务后把端口交给直连兜底，设备侧不断流
+    if [ -x /usr/local/fnclash/bin/fnclash ]; then
+        /usr/local/fnclash/bin/fnclash stop >/dev/null 2>&1
+    else
+        systemctl stop fnclash.service 2>/dev/null
+    fi
+    exit 0
+    ;;
+*)
+    exit 1
+    ;;
+esac

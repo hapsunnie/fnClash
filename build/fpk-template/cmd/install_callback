@@ -1,0 +1,35 @@
+#!/bin/bash
+# fnclash · 安装完成：落位程序 → 生成配置 → 起服务
+# 输出同时进 应用中心安装日志(stdout) 和 $TRIM_PKGVAR/install.log
+
+VAR="${TRIM_PKGVAR:-/tmp}"
+mkdir -p "$VAR" 2>/dev/null
+LOG="$VAR/install.log"
+
+{
+    echo "== $(date '+%F %T') install_callback"
+
+    if [ -z "${TRIM_APPDEST:-}" ] || [ ! -d "$TRIM_APPDEST" ]; then
+        echo "[x] TRIM_APPDEST 未提供"
+        exit 1
+    fi
+
+    chmod +x "$TRIM_APPDEST/bin/fnclash" 2>/dev/null
+    chmod +x "$TRIM_APPDEST/ui/index.cgi" 2>/dev/null
+    chmod +x "$TRIM_APPDEST/core/mihomo" 2>/dev/null
+
+    # systemd 单元：随包提供，安装时就位（卸载时删除，属本应用自有单元）
+    mkdir -p "$TRIM_APPDEST/systemd"
+    for u in fnclash.service fnclash-action.service fnclash-action.path fnclash-fallback.service; do
+        if [ -f "$TRIM_APPDEST/systemd/$u" ]; then
+            cp -f "$TRIM_APPDEST/systemd/$u" /etc/systemd/system/ && echo "unit: /etc/systemd/system/$u"
+        fi
+    done
+
+    "$TRIM_APPDEST/bin/fnclash" __install
+    rc=$?
+    echo "== __install rc=$rc"
+    exit $rc
+} 2>&1 | tee -a "$LOG"
+
+exit ${PIPESTATUS[0]}
