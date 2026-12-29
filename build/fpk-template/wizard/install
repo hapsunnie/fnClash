@@ -16,7 +16,7 @@
         "label": "TUN 接管本机流量",
         "initValue": "off",
         "options": [
-          { "label": "关闭（推荐，仅提供 7890 代理端口）", "value": "off" },
+          { "label": "关闭（推荐，只给局域网设备提供代理端口）", "value": "off" },
           { "label": "开启（接管本机流量也走代理）", "value": "on" }
         ]
       },

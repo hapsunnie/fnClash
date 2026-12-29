@@ -12,6 +12,7 @@ LOG="$VAR/upgrade.log"
         chmod +x "$TRIM_APPDEST/bin/fnclash" 2>/dev/null
         chmod +x "$TRIM_APPDEST/ui/index.cgi" 2>/dev/null
         chmod +x "$TRIM_APPDEST/core/mihomo" 2>/dev/null
+        chmod +x "$TRIM_APPDEST/core/mihomo-arm64" "$TRIM_APPDEST/core/mihomo-amd64" 2>/dev/null
         mkdir -p "$TRIM_APPDEST/systemd"
         for u in fnclash.service fnclash-action.service fnclash-action.path fnclash-fallback.service; do
             [ -f "$TRIM_APPDEST/systemd/$u" ] && cp -f "$TRIM_APPDEST/systemd/$u" /etc/systemd/system/

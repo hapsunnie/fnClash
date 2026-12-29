@@ -17,6 +17,7 @@ LOG="$VAR/install.log"
     chmod +x "$TRIM_APPDEST/bin/fnclash" 2>/dev/null
     chmod +x "$TRIM_APPDEST/ui/index.cgi" 2>/dev/null
     chmod +x "$TRIM_APPDEST/core/mihomo" 2>/dev/null
+    chmod +x "$TRIM_APPDEST/core/mihomo-arm64" "$TRIM_APPDEST/core/mihomo-amd64" 2>/dev/null
 
     # systemd 单元：随包提供，安装时就位（卸载时删除，属本应用自有单元）
     mkdir -p "$TRIM_APPDEST/systemd"

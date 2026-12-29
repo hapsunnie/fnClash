@@ -1,0 +1,21 @@
+# fnclash 1.0.17 / all  fpk 内容指纹
+# manifest.checksum (app.tgz md5) = 9588fa5f1fc1782a80f146d5beccb020
+# 生成时间 = 2026-12-29 17:08:20 +08:00
+# 签名 = 否 (侧载包)
+
+9b8ffbcf48fce25ae8ee5d20f4aa663158ebfc0db7c5a74021b6274f6dad2567  bin/fnclash  90059
+0ce4a860231b5d5ca6a3e8aa59750183f074549ebcd8da0279625aef8d8d1d62  etc/fnclash.conf  3638
+3f24a87be56e05c243bd585607080147b271675d96a79c5ff0279ec3e3f9fe32  systemd/fnclash-action.path  185
+de377070fb7a5688fcb3c8f9cf660085764cc6a868536963d8a29b99523eff75  systemd/fnclash-action.service  193
+0581aac60bba1cfba59ccf28d9629535f30c287b3e83e612931288629d8625d1  systemd/fnclash-fallback.service  532
+530c43f04242f27ecb4ba520e29f6b0e4dfbc05aebd1539dddf8b00cffa68021  systemd/fnclash-watchdog.service  248
+93b2602b69da81070594e38c9671c53430fd04208f01988ebc2ea3fe7ea7a6b6  systemd/fnclash-watchdog.timer  173
+63c80c0f94f0ed734bf9ce4745a8c7d3e97c1e86c82d21646e8ba5beaecfbb81  systemd/fnclash.service  902
+13b61dcee6271051e9c3a2f488506bf54a17a34ece8d7062c0725f833fb1e94c  ui/config  247
+3defd8b09b3e27d48afb6412ca67e6099faa264b4572ae5e130cc90f1628fd0e  ui/images/icon-256.png  78952
+ce937a051e0ca4c277ea6242afd3d15d65d68844797dbfdd1626a82f9eafea4e  ui/images/icon-64.png  6804
+3280f2a7d9ed5ea5f490e982c92f21b6b1cd66477b8d4e85c4007343c8cb11c7  ui/index.cgi  21804
+01f202aee98afc6ba6760d00f9c14cf5557d4dd364702d366540da3d5f099339  ui/index.html  26932
+12cbf5bb870769a50ca876c75220569ccb415e2aac1c2a0c23c289a1a5c778f5  core/mihomo-arm64  63111294
+12ad3518eed389fa7469fceb5281686427a30d689e78f87f20e796473d94742b  core/mihomo-amd64  68161662
+# 面板文件数 = 139

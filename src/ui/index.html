@@ -14,21 +14,34 @@
            --field:#22262c; --accent:#5b8bff; }
   }
   *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--txt);
+  body{margin:0;overflow-wrap:anywhere;max-width:100%;background:var(--bg);color:var(--txt);
        font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
   .wrap{max-width:880px;margin:0 auto;padding:18px 16px 28px}
-  .head{display:flex;align-items:center;gap:10px;margin:2px 0 14px}
-  .head h1{font-size:17px;margin:0;font-weight:600}
+  /* 头部：标题与状态不许被内核那串长文本挤扁，窄屏时内核说明自己换到第二行 */
+  .head{display:flex;align-items:center;gap:10px;margin:6px 0 12px;flex-wrap:wrap}
   .dot{width:9px;height:9px;border-radius:50%;background:var(--off);flex:0 0 auto}
   .dot.ok{background:var(--ok);box-shadow:0 0 0 3px rgba(22,163,74,.16)}
-  .tag{font-size:12px;color:var(--sub);border:1px solid var(--line);border-radius:20px;padding:1px 9px}
+  .tag{font-size:12px;color:var(--sub);border:1px solid var(--line);border-radius:20px;padding:1px 9px;
+       white-space:nowrap;flex:0 0 auto}
+  .tag.core{flex:1 1 240px;min-width:0;white-space:normal;overflow-wrap:anywhere;border-radius:10px;
+       line-height:1.5;padding:3px 9px}
   .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:12px}
   .card h2{font-size:13px;margin:0 0 10px;color:var(--sub);font-weight:600;letter-spacing:.3px}
   .row{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px dashed var(--line);font-size:13px}
   .row:last-child{border-bottom:0}
-  .row .k{color:var(--sub)}
-  .row .v{text-align:right;word-break:break-all}
-  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  .row .k{color:var(--sub);flex:1 1 auto;min-width:7.2em}
+  .row .v{text-align:right;word-break:break-all;flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
+  /* 布尔项拨动开关：贴在行最右边，只有开/关两态 */
+  input.sw{appearance:none;-webkit-appearance:none;flex:0 0 auto;width:44px;height:24px;margin:0;
+       border-radius:12px;background:var(--off);border:0;position:relative;cursor:pointer;
+       transition:background .18s ease}
+  input.sw::after{content:"";position:absolute;top:2px;left:2px;width:20px;height:20px;border-radius:50%;
+       background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25);transition:transform .18s ease}
+  input.sw:checked{background:var(--accent)}
+  input.sw:checked::after{transform:translateX(20px)}
+  input.sw:hover{filter:brightness(1.06)}
+  input.sw:disabled{opacity:.5;cursor:not-allowed}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;word-break:break-all;overflow-wrap:anywhere}
   form{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 2px}
   input[type=text],input[type=password]{flex:1 1 240px;min-width:0;height:38px;background:var(--field);border:1px solid var(--line);
        color:var(--txt);border-radius:8px;padding:0 10px;font-size:13px;outline:none;
@@ -48,7 +61,24 @@
   /* 同一界面里的「应用…」按钮统一成最宽那个的宽度（右边缘对齐），脚本再按真实文本校准一次 */
   form button[type=submit]{min-width:150px;white-space:nowrap}
   .btns{display:flex;gap:8px;flex-wrap:wrap}
-  .hint{font-size:12.5px;color:var(--sub);margin:8px 0 0}
+  .hint{font-size:12.5px;color:var(--sub);margin:8px 0 0;overflow-wrap:anywhere}
+  /* 订阅源槽：一槽一行，当前生效的那行描边高亮 */
+  .srow{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px}
+  .srow-on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+  .sform{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0}
+  .sform button[type=submit]{min-width:0;width:auto;padding:8px 16px}
+  .sno{flex:0 0 18px;text-align:center;color:var(--sub);font:600 12px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  .sform input[type=text].sname{flex:0 1 130px}
+  .sform input[type=text].surl{flex:1 1 260px}
+  .smeta{display:flex;justify-content:space-between;align-items:baseline;gap:10px;margin:6px 0 0;
+       color:var(--sub);font-size:12px}
+  .smeta .stxt{word-break:break-all;min-width:0}
+  .srow-on .smeta{color:var(--accent)}
+  .sops{display:flex;gap:14px;flex:0 0 auto}
+  .sops a{color:var(--sub);text-decoration:none;border-bottom:1px dotted currentColor;cursor:pointer}
+  .sops a:hover{color:var(--accent);border-bottom-color:var(--accent)}
+  .imp{margin-top:10px;border-top:1px dashed var(--line);padding-top:10px}
+  .imp textarea{min-height:96px}
   .msg{background:rgba(47,107,255,.1);border:1px solid rgba(47,107,255,.25);color:var(--txt);
        border-radius:8px;padding:8px 12px;font-size:13px;margin-bottom:12px}
   .panel{width:100%;height:min(72vh,720px);border:1px solid var(--line);border-radius:10px;background:var(--card)}
@@ -86,7 +116,13 @@
   .copy:hover{color:var(--txt);border-color:var(--accent)}
   details summary{transition:color .16s ease}
   details summary:hover{color:var(--accent)}
-  @media (prefers-reduced-motion: reduce){*{animation:none!important;transition:none!important}}
+  /* 手机窄屏：五个开关行只留「名称 + 开关」，中间的说明/状态文字不显示——
+   开关本身就看得出开关，再多一句"开启/关闭"是画蛇添足 */
+@media (max-width:640px){
+  .row.swrow .v{display:none}
+  .row.swrow .k{flex:1 1 auto;min-width:0}
+}
+@media (prefers-reduced-motion: reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
 <body>
@@ -94,10 +130,8 @@
 <div class="wrap">
 
   <div class="head">
-    <span class="dot {{RUN_CLASS}}" id="dot"></span>
-    <h1>Clash 代理</h1>
-    <span class="tag" id="runTag">{{RUN}}</span>
-    <span class="tag">内核 {{CORE}}</span>
+    <span class="dot {{RUN_CLASS}}" id="dot" title="{{RUN}}"></span>
+    <span class="tag core">内核 {{CORE}}</span>
   </div>
 
   {{MSG_BLOCK}}
@@ -108,13 +142,13 @@
     <div class="row"><span class="k">最近内核更新</span><span class="v" id="coreUpd">{{COREUPD}}</span></div>
     <div class="row"><span class="k">代理端口（HTTP 与 SOCKS 混合）</span><span class="v mono">{{MIXED}}</span></div>
     <div class="row"><span class="k">面板与 API 端口</span><span class="v mono">{{API}}</span></div>
-    <div class="row"><span class="k">TUN 接管本机流量</span><span class="v">{{TUN}}</span></div>
-    <div class="row"><span class="k">停止时兜底直连</span><span class="v" id="fbState">{{FALLBACK}}</span></div>
-    <div class="row"><span class="k">局域网直连</span><span class="v" id="lanState">{{LANDIRECT}}</span></div>
+    <div class="row swrow"><span class="k">TUN 接管本机流量</span><span class="v" id="tunState">{{TUN}}</span>{{TUN_SW}}</div>
+    <div class="row swrow"><span class="k">停止时兜底直连</span><span class="v" id="fbState">{{FALLBACK}}</span>{{FB_SW}}</div>
+    <div class="row swrow"><span class="k">局域网直连</span><span class="v" id="lanState">{{LANDIRECT}}</span>{{LAND_SW}}</div>
+    <div class="row swrow"><span class="k">局域网 DNS</span><span class="v" id="dnsState">{{DNSLAN}}</span>{{DNS_SW}}</div>
+    <div class="row swrow"><span class="k">广告拦截</span><span class="v" id="adState">{{ADBLOCK}}</span>{{AD_SW}}</div>
     <div class="row"><span class="k">订阅</span><span class="v">{{SUBSTATE}}</span></div>
-    <div class="row"><span class="k">订阅更新时间</span><span class="v mono">{{SUBUPD}}</span></div>
-    <div class="row"><span class="k">订阅节点</span><span class="v" id="subProto">{{SUBPROTO}}</span></div>
-    <div class="row" id="subNoteRow" style="{{SUBNOTE_STYLE}}"><span class="k">订阅状态</span><span class="v" id="subNote">{{SUBNOTE}}</span></div>
+    <div class="row"><span class="k">订阅更新时间</span><span class="v mono" id="subUpd">{{SUBUPD}}</span></div>
     <div class="row"><span class="k">面板密码</span>
       <span class="v mono">{{SECRET}}
         <button class="copy" type="button" onclick="cp('{{SECRET}}')">复制</button>
@@ -124,109 +158,32 @@
       <button type="button" onclick="act('restart', this)">重启服务</button>
       <button type="button" class="ghost" onclick="act('stop', this)">停止</button>
       <button type="button" class="ghost" onclick="act('start', this)">启动</button>
-      <button type="button" class="ghost" onclick="act('subupdate', this)">立即更新订阅</button>
+      <button type="button" class="ghost" onclick="act('subupdate', this)">更新订阅</button>
     </div>
     <p class="hint">局域网设备把代理指向 <span class="mono" id="pHost">NAS_IP</span>:<span class="mono">{{MIXED}}</span> 即可上网；面板走 <span class="mono">{{API}}</span> 端口。</p>
+    <p class="hint">代理排除网址名单（设备端代理例外／直连名单，按需复制）：
+      <span class="mono" id="bypassList" style="word-break:break-all">{{BYPASS}}</span>
+      <button class="copy" type="button" onclick="cp('{{BYPASS}}')">复制</button>
+    </p>
   </div>
 
   <div class="card">
-    <h2>订阅地址</h2>
-    <form method="post" action="./">
-      <input type="hidden" name="tok" value="{{TOKEN}}">
-      <input type="hidden" name="verb" value="sub">
-      <input type="text" name="a1" placeholder="https://…/api/v1/client/subscribe?token=…（Clash 或 Mihomo 格式）" value="">
-      <button type="submit">应用「订阅地址」</button>
-    </form>
-    <p class="hint">必须是返回 Clash 或 Mihomo yaml 的订阅链接；保存后内核按该地址作为 proxy-provider 拉取节点，端口、面板密码等本机设置不受订阅影响。</p>
+    <h2>订阅源</h2>
+    <div class="row" style="margin-bottom:10px"><span class="k">配置来源</span><span class="v" id="cfgMode">{{CFGMODE}}</span></div>
+    {{SUBS_ROWS}}
+    <details class="hint"><summary style="cursor:pointer">说明（订阅源与每槽的用法）</summary>
+      <p class="hint">每槽一行：槽号 + 名称 + 来源。地址栏改了（填新地址或删空）点 <b>应用</b> ＝ 入槽并立即生效，删空就是清空该槽；地址栏没改点 <b>应用</b> ＝ 直接切到这个槽、不重新拉取。刷新节点用上面运行状态里的「更新订阅」。地址栏填 <span class="mono">http(s)://</span> 订阅地址（只取节点，规则仍由本应用生成）。整份 yaml 走每槽右侧的 <b>导入</b>：粘贴全文或选文件，内核校验通过才落进该槽，并占住该槽；<b>导出</b> 下载该槽当前的 yaml。切换当前源时各槽记住自己的手挑节点。</p>
+    </details>
   </div>
 
   <div class="card">
-    <h2>配置文件（YAML）</h2>
-    <div class="row"><span class="k">配置来源</span><span class="v" id="cfgMode">{{CFGMODE}}</span></div>
-    <div class="row"><span class="k">上次导入</span><span class="v" id="cfgNote">{{CFGNOTE}}</span></div>
-    <form method="post" action="./">
-      <input type="hidden" name="tok" value="{{TOKEN}}">
-      <input type="hidden" name="verb" value="cfgyaml">
-      <textarea name="cfg" id="cfgText" rows="9" spellcheck="false" placeholder="粘贴完整的 Clash 或 mihomo yaml（可含 proxies、proxy-groups、rules、dns 等段），或点右侧“选择文件”导入 .yaml"></textarea>
-      <div class="btns">
-        <input type="file" id="cfgFile" accept=".yaml,.yml,.txt" onchange="readCfg(this)" style="display:none">
-        <button type="button" class="ghost" onclick="document.getElementById('cfgFile').click()">选择文件</button>
-        <button type="submit">应用「配置文件」</button>
-        <button type="button" class="ghost" onclick="act('cfggen', this)">恢复按订阅生成</button>
-        <a class="copy" href="./?dl=config" style="text-decoration:none">下载当前生效配置</a>
-      </div>
-    </form>
-    <p class="hint">导入后原文存 <span class="mono">/var/lib/fnclash/custom.yaml</span>，保存时先用内核校验、通过才生效，起不来会自动回到按订阅生成。本机接入项——代理端口、监听地址、<span class="mono">allow-lan</span>、面板地址与密码、TUN——一律按本页设置写进生效配置，原文里写死的 <span class="mono">127.0.0.1</span>、<span class="mono">allow-lan: false</span> 这类值不会盖掉本页设置，所以机场模板可以原样导入；原文本身始终不改。自定义生效期间订阅不参与生成。</p>
-  </div>
-
-  <div class="card">
-    <h2>端口与模式</h2>
+    <h2>代理端口</h2>
     <form method="post" action="./" style="align-items:center">
       <input type="hidden" name="tok" value="{{TOKEN}}">
       <input type="hidden" name="verb" value="port">
       <input type="text" name="a1" placeholder="代理端口，默认 7890" value="{{MIXED}}">
-      <button type="submit">应用「代理端口」</button>
+      <button type="submit">应用</button>
     </form>
-    <form method="post" action="./" style="align-items:center">
-      <input type="hidden" name="tok" value="{{TOKEN}}">
-      <input type="hidden" name="verb" value="tun">
-      <select name="a1" class="sel">
-        <option value="on">开启（接管 NAS 本机流量）</option>
-        <option value="off">关闭（只给局域网其它设备用代理端口）</option>
-      </select>
-      <button type="submit">应用「TUN 接管」</button>
-    </form>
-    <form method="post" action="./" style="align-items:center">
-      <input type="hidden" name="tok" value="{{TOKEN}}">
-      <input type="hidden" name="verb" value="fallback">
-      <select name="a1" class="sel">
-        <option value="on">开启（停服务后端口继续可用，设备不断网）</option>
-        <option value="off">关闭（停服务即关端口，设备会断流）</option>
-      </select>
-      <button type="submit">应用「停止策略」</button>
-    </form>
-    <form method="post" action="./" style="align-items:center">
-      <input type="hidden" name="tok" value="{{TOKEN}}">
-      <input type="hidden" name="verb" value="landirect">
-      <select name="a1" class="sel">
-        <option value="on">开启（内网与本机地址直连，不进代理）</option>
-        <option value="off">关闭（内网地址也按代理规则处理）</option>
-      </select>
-      <button type="submit">应用「局域网直连」</button>
-    </form>
-    <p class="hint">当前：<b>{{TUN}}</b>。TUN 只把 <b>NAS 本机</b>的连接抓进内核，局域网其它设备仍按各自设置走 <span class="mono">{{MIXED}}</span> 端口；抓进来后照样按配置里的规则分流，命中直连规则的走直连，不是所有流量都过节点。用自定义 yaml 时，这个开关同样生效：开启就按本应用口径在生效配置里写 tun 段，关闭就把它去掉，导入的原文始终不动。</p>
-    <p class="hint">「局域网直连」开着时，内网与私有地址一律直连、不送进代理节点——手机把代理指向本机后，访问本机端口上的应用（包括本页、硬件管家）不会绕道机场节点。飞牛远程访问域名（5ddd.com）不在其列：这类域名的公网解析结果就是 127.0.0.1，真正的监听在访问方设备本地，只能在手机的代理旁路列表里写 <span class="mono">*.5ddd.com</span> 让请求留在本机。</p>
-  </div>
-
-  <div class="card">
-    <h2>局域网 DNS（干净解析与去广告）</h2>
-    <div class="row"><span class="k">DNS 服务</span><span class="v" id="dnsState">{{DNSLAN}}</span></div>
-    <div class="row"><span class="k">广告拦截</span><span class="v" id="adState">{{ADBLOCK}}</span></div>
-    <form method="post" action="./" style="align-items:center">
-      <input type="hidden" name="tok" value="{{TOKEN}}">
-      <input type="hidden" name="verb" value="dns">
-      <select name="a1" class="sel">
-        <option value="on">开启（本机 53 端口对外解析）</option>
-        <option value="off">关闭（不对外解析）</option>
-      </select>
-      <button type="submit">应用「DNS 服务」</button>
-    </form>
-    <form method="post" action="./" style="align-items:center">
-      <input type="hidden" name="tok" value="{{TOKEN}}">
-      <input type="hidden" name="verb" value="adblock">
-      <select name="a1" class="sel">
-        <option value="on">开启（拦截广告与追踪域名）</option>
-        <option value="off">关闭（不做域名过滤）</option>
-      </select>
-      <button type="submit">应用「广告拦截」</button>
-    </form>
-    <details class="hint"><summary style="cursor:pointer">说明（怎么接、注意什么）</summary>
-      <p>在路由器 DHCP 里把下发的 DNS 改成本机地址，局域网设备就会来这儿解析：上游走 DoH（不被投毒），广告与追踪域名直接回 REFUSED，设备连地址都拿不到。</p>
-      <p>只换解析：设备流量该直连还是直连、该走代理还走代理；这里的 DNS 不是代理，改 DNS 不会让设备翻墙。</p>
-      <p>解析模式固定返回真实 IP。假 IP 模式（fake-ip）会让设备拿到 198.18.x.x 的假地址，除走代理外哪儿也去不了，所以不提供这个选项。</p>
-      <p>53 端口被别的服务占用时不会抢占，只在页面上提示；本机暂停服务时，兜底实例会继续接住 53，设备不会因为停服务解析不了。</p>
-      <p>顺带：本机自己也要用这套解析的话，把 /etc/resolv.conf 指向 127.0.0.1 即可（可选，不改也能正常用）。</p>
-    </details>
   </div>
 
   <div class="card">
@@ -346,11 +303,20 @@
   }
   window.setBusy = setBusy;
   function afterPaint(fn){ setTimeout(fn, 60); }   // 先让浏览器画出「执行中」，再提交
-  window.act = function(verb, btn){
+  // 拨动开关：点一下就提交相反状态，动词就是该项原本的 verb
+  window.swGo = function(el){
+    if (!el) return;
+    act(el.getAttribute("data-verb"), el, el.checked ? "on" : "off");
+  };
+  function syncSw(verb, on){
+    var el = document.querySelector('input.sw[data-verb="' + verb + '"]');
+    if (el && !el.disabled && el.checked !== on) el.checked = on;
+  }
+  window.act = function(verb, btn, a1){
     setBusy(btn || null, "执行中…");
     var f = document.createElement("form");
     f.method = "post"; f.action = "./";
-    [["tok","{{TOKEN}}"],["verb",verb],["a1",""]].forEach(function(p){
+    [["tok","{{TOKEN}}"],["verb",verb],["a1",(a1 === undefined || a1 === null) ? "" : String(a1)]].forEach(function(p){
       var i = document.createElement("input"); i.type="hidden"; i.name=p[0]; i.value=p[1]; f.appendChild(i);
     });
     document.body.appendChild(f);
@@ -363,15 +329,54 @@
     var b = f.querySelector("button[type=submit], button:not([type])");
     setBusy(b, "执行中…");
   }, true);
-  // 选择文件后读进文本框，仍走普通表单提交（CGI 不接受 multipart）
-  window.readCfg = function(input){
+  // 带正文的提交：普通表单提交会丢掉空字段，这里显式拼一张表单再交上去
+  window.postForm = function(verb, fields, btn){
+    setBusy(btn || null, "执行中…");
+    var f = document.createElement("form");
+    f.method = "post"; f.action = "./";
+    var all = [["tok", "{{TOKEN}}"], ["verb", verb]];
+    for (var k in fields) if (fields.hasOwnProperty(k)) all.push([k, fields[k]]);
+    all.forEach(function(p){
+      var i = document.createElement("input"); i.type = "hidden"; i.name = p[0]; i.value = p[1]; f.appendChild(i);
+    });
+    document.body.appendChild(f);
+    afterPaint(function(){ f.submit(); });
+  };
+  // 每槽的「导入」面板：打开/收起
+  window.toggleImp = function(n){
+    var p = document.getElementById("imp" + n);
+    if (!p) return;
+    p.style.display = (p.style.display === "none") ? "block" : "none";
+    if (p.style.display === "block") {
+      var ta = document.getElementById("impText" + n);
+      if (ta) ta.focus();
+    }
+  };
+  // 选文件后读进该槽的文本框（CGI 不接受 multipart，统一走 urlencoded 正文）
+  window.readImp = function(n, input){
     var f = input.files && input.files[0];
     if (!f) return;
-    if (f.size > 512 * 1024) { alert("文件超过 512 KB，请精简后再导入"); input.value = ""; return; }
+    if (f.size > 480 * 1024) { alert("文件超过 480 KB，请精简后再导入"); input.value = ""; return; }
     var fr = new FileReader();
-    fr.onload = function(){ document.getElementById("cfgText").value = String(fr.result || ""); };
+    fr.onload = function(){
+      var ta = document.getElementById("impText" + n);
+      if (ta) ta.value = String(fr.result || "");
+    };
     fr.readAsText(f, "utf-8");
     input.value = "";
+  };
+  // 导入到第 n 槽：名称沿用该行输入框，正文带过去，由后端拼装 + 内核校验后生效
+  window.impGo = function(btn, n){
+    var ta = document.getElementById("impText" + n);
+    var txt = ta ? String(ta.value || "") : "";
+    if (!txt.replace(/\s/g, "")) { alert("先粘贴 yaml 内容或选择文件"); return; }
+    if (txt.length > 480 * 1024) { alert("内容超过 480 KB，请精简后再导入"); return; }
+    var nm = "";
+    var row = document.getElementById("imp" + n);
+    var box = row ? row.closest(".srow") : null;
+    var ni = box ? box.querySelector("input.sname") : null;
+    if (ni) nm = ni.value;
+    postForm("subyaml", {a1: String(n), a2: nm, cfg: txt}, btn);
   };
   window.cp = function(t){
     if (navigator.clipboard) navigator.clipboard.writeText(t);
@@ -379,7 +384,8 @@
   };
   // 同一界面内所有「应用…」按钮：先量自然宽度，再统一成最宽那个
   function alignApplyBtns(){
-    var bs = [].slice.call(document.querySelectorAll("form button[type=submit]"));
+    // 订阅源那几行的「保存」按钮是行内小按钮，不参与统一宽度
+    var bs = [].slice.call(document.querySelectorAll("form:not(.sform) button[type=submit]"));
     if (!bs.length) return;
     bs.forEach(function(b){ b.style.minWidth = "0"; });
     var w = 0;
@@ -403,26 +409,32 @@
       var on = String(s.run) === "1";
       var d = document.getElementById("dot");
       d.className = "dot " + (on ? "ok" : "");
-      document.getElementById("runTag").textContent = on ? "运行中" : "未运行";
+      var rw = on ? "运行中" : "未运行";
+      d.title = rw; d.setAttribute("aria-label", rw);
       if (s.boot) document.getElementById("coreNote").textContent = s.boot;
       if (s.coreupd) document.getElementById("coreUpd").textContent = s.coreupd;
       if (s.fallback) document.getElementById("fbState").textContent = s.fallback;
       if (s.dns) document.getElementById("dnsState").textContent = s.dns;
       if (s.adblock) document.getElementById("adState").textContent = s.adblock;
       if (s.landirect) document.getElementById("lanState").textContent = s.landirect;
-      // 导入是后台异步生效的：这两行必须随轮询更新，否则提交那一刻的旧值会一直挂在页面上
-      if (s.cfgmode) document.getElementById("cfgMode").textContent =
-        (s.cfgmode === "yaml" ? "自定义 yaml（导入即生效）" : "按订阅生成");
-      if (document.getElementById("cfgNote"))
-        document.getElementById("cfgNote").textContent = s.cfgnote ? s.cfgnote : "尚未导入";
-      // 订阅拉取是后台动作：成功换协议、失败带原因，都必须随轮询回写
-      if (s.subproto && document.getElementById("subProto"))
-        document.getElementById("subProto").textContent = s.subproto;
-      var sn = document.getElementById("subNote"), snr = document.getElementById("subNoteRow");
-      if (sn && snr) {
-        if (s.subnote) { sn.textContent = s.subnote; snr.style.display = ""; }
-        else { snr.style.display = "none"; }
+      // 开关跟着真实状态回正：别的窗口改过，这里的左右位置不会显示反
+      if (s.tunstate) document.getElementById("tunState").textContent = s.tunstate;
+      if (s.tunon) syncSw("tun", String(s.tunon) === "on");
+      if (s.fbon) syncSw("fallback", String(s.fbon) === "on");
+      if (s.landon) syncSw("landirect", String(s.landon) === "on");
+      if (s.dnson) syncSw("dns", String(s.dnson) === "on");
+      if (s.adon) syncSw("adblock", String(s.adon) === "on");
+      // 配置来源随轮询回写：整份生效 / 按订阅生成 / 未设置源
+      var cm = document.getElementById("cfgMode");
+      if (cm && s.cfgmode) {
+        cm.textContent = s.cfgmode === "full" ? "完整配置（当前源整份生效）"
+                        : s.cfgmode === "sub" ? "按订阅生成"
+                        : s.cfgmode === "yaml" ? "自定义 yaml（旧模式）" : "未设置源";
       }
+      // 订阅节点数与订阅说明已画在各槽自己的行里，顶部不再重复；
+      // 这里只回写「订阅更新时间」，免得它像过去那样永远停在首屏那一刻
+      var su = document.getElementById("subUpd");
+      if (su && s.subupd) su.textContent = s.subupd;
     }).catch(function(){});
   }
   poll();
