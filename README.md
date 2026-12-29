@@ -2,29 +2,32 @@
 
 把原来「Docker + compose 起 clash + 一个网页面板」的玩法，做成 fnOS 原生 fpk：内核、面板、订阅管理、启停都在同一个包里，装完即用，不依赖 Docker。
 
-- **内置内核，首装不依赖外网**：包内带 mihomo 官方内核，装完就能跑；能连通 GitHub 且发现有更新版本时，后台自动换成在线版本，不通就继续用包内的。
+- **内核随包或按需在线取**：`x86` / `arm` 包内带 mihomo 官方内核，装完就能跑、首装不依赖外网；`all` 包一个包通吃两种架构、包内不带内核，首装时按本机架构在线取一份，取不到也能先把应用装好再点一下补。能连通 GitHub 且发现有更新版本时，后台自动换成在线版本。
 - **桌面入口一页管完**：运行状态、订阅地址、配置文件、端口、TUN、局域网 DNS、停止策略、内核更新，全在「Clash 代理」页面里，不用 SSH。
 - **局域网设备直接用**：设备把 HTTP/SOCKS 代理指向 `NAS 地址:7890` 即可；面板在 `9090` 端口。
+- **节点组手动 + 自动**：`节点选择` 仍是手动点，组内可挂 `自动选择` 与各地域组（香港、日本、美国…），地域组自己按延迟挑活节点；地域按订阅里的节点名自动生成，换机场不用改配置。
+- **出问题自己恢复**：内置看门狗每 30 秒从代理端口真探活一次，连续两次不通就自动重启内核并留痕（`/var/lib/fnclash/events.log`）。
 - **停服务不断网**：停止应用时，代理端口交给同包内核的直连兜底实例，指向它的设备不会因为停服务而断流。
 - **可当局域网 DNS 用**：干净解析（DoH 上游、返回真实 IP）+ 广告/追踪域名在 DNS 层直接拒解析，设备只换解析、流量路径不变。
 - **两种配置来源**：只填一条订阅自动生成，或直接导入机场/手写的完整 Clash yaml（导入前用内核 `-t` 校验，失败原样不动）。
 
 ## 下载
 
-安装包只通过 **[Releases](https://github.com/hapsunnie/fnClash/releases)** 发布，每个版本附两个架构的 fpk 与同名校验文件：
+安装包只通过 **[Releases](https://github.com/hapsunnie/fnClash/releases)** 发布，每个版本附 fpk 与同名校验文件：
 
 | 附件 | 用途 |
 | --- | --- |
-| `fnclash-<版本>-x86.fpk` | x86_64 的 NAS |
-| `fnclash-<版本>-arm.fpk` | arm64 的 NAS（RK 系列等） |
-| `*.fpk.sha256` | 下载后校验用：`sha256sum -c fnclash-<版本>-x86.fpk.sha256` |
+| `fnclash-<版本>-all.fpk` | 一个包通吃 x86_64 / arm64，包内不带内核，首装时在线取（约 7 MB） |
+| `fnclash-<版本>-x86.fpk` | x86_64 的 NAS，内核在包里，首装不依赖外网 |
+| `fnclash-<版本>-arm.fpk` | arm64 的 NAS（RK 系列等），内核在包里 |
+| `*.fpk.sha256` | 下载后校验用：`sha256sum -c fnclash-<版本>-all.fpk.sha256` |
 | `*.fpk.contents.txt` | 包内每个文件的 SHA256 与大小，用来核对「这个包到底装了什么」 |
 
 仓库里的 `dist/` 只是本地构建输出，不作为下载入口；历史版本的包都在 Releases 页的 Assets 里。
 
 ## 安装
 
-1. 从 Releases 下载对应架构的 fpk（x86_64 用 `-x86`，arm64 用 `-arm`），并校验一次 `.sha256`。
+1. 从 Releases 下载 fpk：不想分辨架构就用 `-all`（首装需联网取内核），离线环境用 `-x86` / `-arm`，并校验一次 `.sha256`。
 2. 在 fnOS 应用中心「手动安装」选择该 fpk；安装向导里只有一项 TUN 开关，默认关闭。
 3. 桌面出现「Clash 代理」图标，点开就是主页面。
 
@@ -53,7 +56,7 @@ src/            应用源码（打包时原样进包）
   panel/            metacubexd 面板静态站点
   ui/               桌面入口页面（fnOS CGI + 模板 + 图标）
   etc/              运行配置模板 fnclash.conf
-  systemd/          四个自有单元：主服务、动作队列、兜底实例
+  systemd/          六个自有单元：主服务、动作队列、兜底实例、看门狗 service+timer
   geo/              country.mmdb / geosite.dat（离线也能跑 GEOIP / GEOSITE）
 build/          打包脚本与 fpk 骨架（manifest、cmd 生命周期、wizard、图标、fnpack.exe）
 examples/       可直接导入的完整 Clash yaml 样例

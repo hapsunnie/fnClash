@@ -1,0 +1,11 @@
+[Unit]
+Description=fnclash watchdog timer (every 30s)
+
+[Timer]
+OnBootSec=90
+OnUnitActiveSec=30
+AccuracySec=5s
+Unit=fnclash-watchdog.service
+
+[Install]
+WantedBy=timers.target

@@ -16,7 +16,7 @@
 ## 端口
 
 - `7890`：HTTP/SOCKS 混合代理端口（局域网可用）
-- `9090`：面板与 RESTful API（面板地址 `http://NAS:9090/ui/`）
+- `9090`：面板与 RESTful API（面板地址 `http://NAS:9090/ui/`；经飞牛远程打开时面板端口不在隧道里，页面会直接给出局域网 / IPv6 两个直连地址）
 
 ## 内核配置怎么来
 
@@ -107,7 +107,7 @@ fnclash uninstall --purge      # 连订阅一起清掉
 
 ## 边界与注意事项
 
-- 只写本应用自有路径与自有 systemd 单元（`fnclash.service`、`fnclash-action.path/.service`），不碰系统其它服务。
+- 只写本应用自有路径与自有 systemd 单元（`fnclash.service`、`fnclash-action.path/.service`、`fnclash-fallback.service`、`fnclash-watchdog.service/.timer`），不碰系统其它服务。
 - TUN 需要 root 与 `/dev/net/tun`；关闭 TUN 时只提供 7890，不接管本机流量。
 - 订阅必须是 Clash / Mihomo 格式的 yaml；只有 base64 节点列表的订阅需先在机场侧选「Clash」格式。
 - 面板密码 = `/etc/fnclash/fnclash.conf` 的 `FC_SECRET`，页面里可直接复制。

@@ -1,0 +1,10 @@
+[Unit]
+Description=fnclash watchdog: probe the proxy port and self-heal
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/fnclash/fnclash.env
+ExecStart=/usr/local/fnclash/bin/fnclash __watchdog
+Nice=10
+IOSchedulingClass=idle

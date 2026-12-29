@@ -1,6 +1,6 @@
 # =============================================================================
 #  fnclash fpk 打包器
-#  用法: pwsh -File build\build-fpk.ps1 -Version 1.0.0 -Platform x86|arm [-Sign]
+#  用法: pwsh -File build\build-fpk.ps1 -Version 1.0.0 -Platform x86|arm|all [-Sign]
 #  产物: dist\fnclash-<ver>-<platform>.fpk (+ .sha256 / .contents.txt)
 #  说明: 内置 mihomo 内核按平台取 src\core\mihomo-amd64|mihomo-arm64，
 #        面板取 src\panel（metacubexd dist）。
@@ -8,7 +8,7 @@
 [CmdletBinding()]
 param(
     [string]$Version  = "1.0.0",
-    [ValidateSet("x86","arm")] [string]$Platform = "arm",
+    [ValidateSet("x86","arm","all")] [string]$Platform = "arm",
     [switch]$Sign
 )
 
@@ -38,12 +38,14 @@ function Copy-Lf([string]$from, [string]$to) {
 if (-not (Test-Path -LiteralPath $Fnpack)) { Fail "缺少 build\tools\fnpack.exe" }
 if (-not (Test-Path -LiteralPath $SrcDir))  { Fail "缺少 src 目录" }
 
-$coreName = if ($Platform -eq "x86") { "mihomo-amd64" } else { "mihomo-arm64" }
-$coreSrc  = Join-Path $SrcDir "core\$coreName"
-if (-not (Test-Path -LiteralPath $coreSrc)) { Fail "缺少内核 $coreSrc" }
+# all = 纯在线安装版：不带内核，platform=all 一个包通吃 x86_64 / arm64，
+# 首次安装按本机架构从 GitHub（含镜像）取一份 mihomo
+$coreName = if ($Platform -eq "x86") { "mihomo-amd64" } elseif ($Platform -eq "arm") { "mihomo-arm64" } else { "" }
+$coreSrc  = if ($coreName) { Join-Path $SrcDir "core\$coreName" } else { "" }
+if ($coreName -and -not (Test-Path -LiteralPath $coreSrc)) { Fail "缺少内核 $coreSrc" }
 
 Say ""
-Say "  fnclash fpk 打包  $Version / $Platform ($coreName)" Cyan
+Say "  fnclash fpk 打包  $Version / $Platform ($(if ($coreName) { $coreName } else { '纯在线·不内置内核' }))" Cyan
 Say "  ------------------------------------------------"
 
 # --- 1. 清空工作目录 --------------------------------------------------------
@@ -55,6 +57,13 @@ foreach ($d in @("app", "cmd", "config", "wizard")) {
 # --- 2. manifest / config / wizard / 图标 ----------------------------------
 $mf = [IO.File]::ReadAllText((Join-Path $TplDir "manifest"), [Text.Encoding]::UTF8)
 $mf = $mf.Replace("__VER__", $Version).Replace("__PLATFORM__", $Platform)
+if (-not $coreName) {
+    $mfBefore = $mf
+    $mf = $mf.Replace(
+        "内置官方内核与 metacubexd 面板：装完即用、首装不依赖外网；能连通 GitHub 时自动换成更新的内核，不通就用包内版本。",
+        "一个安装包通吃 x86_64 / arm64：首次安装按本机架构在线取一份官方内核（约 60 MB），装完即可用；取不到时应用照常装好，页面里点「检查并更新内核」或指定本地内核文件再补。")
+    if ($mf -eq $mfBefore) { Fail "manifest desc 未命中纯在线文案，模板可能已改动" }
+}
 Write-Lf (Join-Path $FpkDir "manifest") $mf
 
 Copy-Lf (Join-Path $TplDir "config\privilege") (Join-Path $FpkDir "config\privilege")
@@ -83,6 +92,8 @@ foreach ($m in @(
     @{ Src = "systemd\fnclash-action.service"; Dst = "systemd\fnclash-action.service" },
     @{ Src = "systemd\fnclash-action.path";    Dst = "systemd\fnclash-action.path" },
     @{ Src = "systemd\fnclash-fallback.service"; Dst = "systemd\fnclash-fallback.service" },
+    @{ Src = "systemd\fnclash-watchdog.service"; Dst = "systemd\fnclash-watchdog.service" },
+    @{ Src = "systemd\fnclash-watchdog.timer";   Dst = "systemd\fnclash-watchdog.timer" },
     @{ Src = "ui\config";         Dst = "ui\config" },
     @{ Src = "ui\index.cgi";      Dst = "ui\index.cgi" },
     @{ Src = "ui\index.html";     Dst = "ui\index.html" },
@@ -99,8 +110,10 @@ New-Item -ItemType Directory -Force -Path $uiImg | Out-Null
 Copy-Item -LiteralPath (Join-Path $TplDir "ICON.PNG")     -Destination (Join-Path $uiImg "icon-64.png")  -Force
 Copy-Item -LiteralPath (Join-Path $TplDir "ICON_256.PNG") -Destination (Join-Path $uiImg "icon-256.png") -Force
 
-New-Item -ItemType Directory -Force -Path (Join-Path $appRoot "core") | Out-Null
-Copy-Item -LiteralPath $coreSrc -Destination (Join-Path $appRoot "core\mihomo") -Force
+if ($coreName) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $appRoot "core") | Out-Null
+    Copy-Item -LiteralPath $coreSrc -Destination (Join-Path $appRoot "core\mihomo") -Force
+}
 
 # 地理库：GEOIP 规则用（内核 -d 目录下找 country.mmdb），随包带一份，装完即可离线用 GEOIP
 $geoSrc = Join-Path $SrcDir "geo"
@@ -118,8 +131,12 @@ if (-not (Test-Path -LiteralPath $panelSrc)) { Fail "缺少面板目录 src\pane
 $panelDst = Join-Path $appRoot "panel"
 Copy-Item -LiteralPath $panelSrc -Destination $panelDst -Recurse -Force
 
-$coreSize = [math]::Round((Get-Item -LiteralPath $coreSrc).Length / 1MB, 1)
-Say "  内核: $coreName ($coreSize MB)" DarkGray
+if ($coreName) {
+    $coreSize = [math]::Round((Get-Item -LiteralPath $coreSrc).Length / 1MB, 1)
+    Say "  内核: $coreName ($coreSize MB)" DarkGray
+} else {
+    Say "  内核: 不内置（安装时按本机架构在线获取）" DarkGray
+}
 Say "  面板: $((Get-ChildItem -LiteralPath $panelDst -Recurse -File).Count) 个文件" DarkGray
 
 # --- 5. 打包 --------------------------------------------------------------
@@ -160,12 +177,16 @@ if ($declared -ne $actual) { Fail "checksum 不符: manifest=$declared 实际=$a
 Say "  [ok] checksum 匹配 app.tgz" Green
 
 $entries = & tar -tzf (Join-Path $work "app.tgz")
-foreach ($need in @("bin/fnclash","etc/fnclash.conf","core/mihomo",
-                    "systemd/fnclash.service","systemd/fnclash-action.service","systemd/fnclash-action.path","systemd/fnclash-fallback.service",
-                    "ui/config","ui/index.cgi","ui/index.html","ui/images/icon-64.png","ui/images/icon-256.png",
-                    "panel/index.html","geo/country.mmdb","geo/geosite.dat")) {
+$needList = @("bin/fnclash","etc/fnclash.conf",
+              "systemd/fnclash.service","systemd/fnclash-action.service","systemd/fnclash-action.path","systemd/fnclash-fallback.service",
+              "systemd/fnclash-watchdog.service","systemd/fnclash-watchdog.timer",
+              "ui/config","ui/index.cgi","ui/index.html","ui/images/icon-64.png","ui/images/icon-256.png",
+              "panel/index.html","geo/country.mmdb","geo/geosite.dat")
+if ($coreName) { $needList += "core/mihomo" }
+foreach ($need in $needList) {
     if (-not ($entries -contains $need)) { Fail "app.tgz 缺少 $need" }
 }
+if (-not $coreName -and ($entries -contains "core/mihomo")) { Fail "纯在线包不应包含 core/mihomo" }
 Say "  [ok] app.tgz 载荷齐全 ($($entries.Count) 个条目)" Green
 
 foreach ($c in @("main","install_callback","uninstall_callback","upgrade_callback","config_callback")) {
@@ -183,7 +204,9 @@ Say "  [ok] 脚本全部 LF，无 CR" Green
 $mode_sh = (& tar -tvzf (Join-Path $work "app.tgz") | Select-String "/?bin/fnclash$").Line
 if ($mode_sh -notmatch "^-rwx") {
     Say "  [i] app.tgz 内 bin/fnclash 无执行位（Windows 打包必然如此），由 install_callback 的 chmod 补齐" DarkGray
-    foreach ($need in @("bin/fnclash","core/mihomo","ui/index.cgi")) {
+    $chmodNeed = @("bin/fnclash","ui/index.cgi")
+    if ($coreName) { $chmodNeed += "core/mihomo" }
+    foreach ($need in $chmodNeed) {
         $cbText = [IO.File]::ReadAllText((Join-Path $work "cmd\install_callback"), [Text.Encoding]::UTF8)
         if ($cbText -notmatch [regex]::Escape($need)) { Fail "install_callback 没有对 $need 做 chmod" }
     }
@@ -208,8 +231,12 @@ Get-ChildItem -LiteralPath $scanDirs -Recurse -File |
         $rel = $_.FullName.Substring($appX.Length + 1).Replace("\", "/")
         $lines.Add(("{0}  {1}  {2}" -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower(), $rel, $_.Length))
     }
-$coreHash = (Get-FileHash -LiteralPath (Join-Path $appX "core\mihomo") -Algorithm SHA256).Hash.ToLower()
-$lines.Add("$coreHash  core/mihomo  $((Get-Item -LiteralPath (Join-Path $appX 'core\mihomo')).Length)")
+if ($coreName) {
+    $coreHash = (Get-FileHash -LiteralPath (Join-Path $appX "core\mihomo") -Algorithm SHA256).Hash.ToLower()
+    $lines.Add("$coreHash  core/mihomo  $((Get-Item -LiteralPath (Join-Path $appX 'core\mihomo')).Length)")
+} else {
+    $lines.Add("# 内核：不内置（platform=all，首次安装按本机架构在线获取）")
+}
 $lines.Add("# 面板文件数 = $((Get-ChildItem -LiteralPath (Join-Path $appX 'panel') -Recurse -File).Count)")
 [IO.File]::WriteAllLines("$final.contents.txt", $lines, $Utf8NoBom)
 

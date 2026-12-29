@@ -238,6 +238,13 @@
     <div id="panelBox" style="display:none">
       <iframe id="panelFrame" class="panel" src="about:blank" referrerpolicy="no-referrer"></iframe>
     </div>
+    <div id="panelRemote" style="display:none">
+      <p class="hint" id="rNoteHttps" style="display:none">当前页面走的是 https，而面板在另一个端口上、用的是 http。https 页面里的窗口嵌不进 http 内容（浏览器按混合内容直接丢掉），所以这里改成在新窗口打开 —— 不是密码问题。点上面的「在新窗口打开面板」即可；被拦了就复制下面的地址手动打开。</p>
+      <p class="hint" id="rNoteRemote">现在是远程访问（<span class="mono" id="rHost"></span>）。面板在另一个端口上，飞牛远程只为应用入口建隧道，这个端口不在隧道里，所以这里的窗口打不开——不是密码问题。复制下面任一直连地址，用浏览器打开即可。</p>
+      <div class="row"><span class="k">局域网</span><span class="v mono" id="rLanUrl">—</span><button class="copy" type="button" onclick="cpText('rLanUrl')">复制</button></div>
+      <div class="row" id="rV6Row"><span class="k">外网 IPv6</span><span class="v mono" id="rV6Url">—</span><button class="copy" type="button" onclick="cpText('rV6Url')">复制</button></div>
+      <p class="hint">IPv6 地址随路由器前缀变化，以本页显示的为准；手机走流量也能打开，但打开前要确认这个地址不走代理。必要时把 <span class="mono">*.5ddd.com,192.168.1.*,localhost,127.0.0.1</span> 加进客户端代理例外。</p>
+    </div>
     <p class="hint">面板（metacubexd）随内核一起提供，首次打开若要求填写后端地址，填 <span class="mono" id="apiHint"></span>，密码填上面的面板密码。</p>
   </div>
 
@@ -246,14 +253,72 @@
 (function(){
   var host = location.hostname;
   var api = "{{API}}";
+  var lanIp = "{{LANIP}}";
+  var v6 = "{{IPV6}}";
+  // 面板和页面不在同一个端口：飞牛远程只为「应用入口」建隧道，面板端口不在隧道里。
+  // 所以先看当前地址——私网 / 单段主机名 / .local / IPv6 字面量算直连，其余（*.5ddd.com 等）算远程。
+  function isDirect(h){
+    if (!h) return true;
+    if (h === "localhost" || h === "127.0.0.1" || h === "::1") return true;
+    if (h.charAt(0) === "[") return true;
+    if (h.indexOf(".") < 0) return true;
+    if (/\.local$/i.test(h)) return true;
+    if (/^10\./.test(h) || /^127\./.test(h) || /^192\.168\./.test(h)) return true;
+    if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
+    return false;
+  }
+  var direct = isDirect(host);
+  var httpsPage = (location.protocol === "https:");
+  var lanUrl = lanIp ? "http://" + lanIp + ":" + api + "/ui/" : "";
+  var v6Url = v6 ? "http://[" + v6 + "]:" + api + "/ui/" : "";
   document.getElementById("pHost").textContent = host;
-  document.getElementById("apiHint").textContent = host + ":" + api;
+  document.getElementById("apiHint").textContent = (lanIp || host) + ":" + api;
+  var rb = document.getElementById("panelRemote");
+  var pb = document.getElementById("panelBtn");
+  if (rb) {
+    document.getElementById("rHost").textContent = host;
+    document.getElementById("rLanUrl").textContent = lanUrl || "（未取到局域网地址）";
+    document.getElementById("rV6Url").textContent = v6Url || "（本机暂无全局 IPv6）";
+    if (!v6Url) document.getElementById("rV6Row").style.display = "none";
+    var nh = document.getElementById("rNoteHttps");
+    var nr = document.getElementById("rNoteRemote");
+    if (httpsPage) {
+      if (nh) nh.style.display = "block";
+      if (nr) nr.style.display = "none";
+      rb.style.display = "block";
+      if (pb) pb.textContent = "在新窗口打开面板";
+    } else if (!direct) {
+      rb.style.display = "block";
+      if (pb) pb.textContent = "收起说明";
+    }
+  }
+  window.cpText = function(id){
+    var e = document.getElementById(id);
+    var t = e ? (e.textContent || "").trim() : "";
+    if (t && t.charAt(0) !== "\uff08") window.cp(t);
+  };
   window.loadPanel = function(){
     var box = document.getElementById("panelBox");
     var f = document.getElementById("panelFrame");
     var b = document.getElementById("panelBtn");
+    // https 页面里嵌 http 面板属于混合内容，webview 会直接丢掉这个窗口。
+    // 所以 https 一律开新窗口：新窗口是顶层导航，不受混合内容限制。
+    // 必须在点击手势里同步 open，放到 await / 定时之后再开会被当弹窗拦掉。
+    if (httpsPage) {
+      var u = lanIp ? ("http://" + lanIp + ":" + api + "/ui/") : "";
+      if (u) window.open(u, "_blank");
+      if (rb) rb.style.display = "block";
+      if (b) b.textContent = "在新窗口打开面板";
+      return;
+    }
+    if (!direct) {
+      var openBox = !!(rb && rb.style.display === "block");
+      if (rb) rb.style.display = openBox ? "none" : "block";
+      if (b) b.textContent = openBox ? "打开面板" : "收起说明";
+      return;
+    }
     if (box.style.display === "none" || !f.src || f.src === "about:blank") {
-      f.src = location.protocol + "//" + host + ":" + api + "/ui/";
+      f.src = "http://" + host + ":" + api + "/ui/";
       box.style.display = "block";
       if (b) b.textContent = "关闭面板";
     } else {

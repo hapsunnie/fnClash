@@ -17,11 +17,18 @@ umask 022
 APP_DIR=/usr/local/fnclash
 STATE_DIR=/var/lib/fnclash
 CONF=/etc/fnclash/fnclash.conf
+# 用户设置备份：/etc/fnclash 属程序侧、卸载即删，而订阅地址有有效期、过期要重新获取，
+# 丢了就得回机场后台重贴一次。所以每次改设置都往用户数据目录留一份，重装时按它恢复。
+SETBAK=/var/lib/fnclash/settings.bak
+# 选点备份：面板里手挑的节点也存在用户数据目录，重装后照着恢复，不让人重新挑一遍
+SELBAK=/var/lib/fnclash/selection.bak
 CORE="$APP_DIR/core/mihomo"
 SVC=fnclash.service
 ACT_SVC=fnclash-action.service
 ACT_PATH=fnclash-action.path
 FALLBACK_SVC=fnclash-fallback.service
+WATCH_SVC=fnclash-watchdog.service
+WATCH_TIMER=fnclash-watchdog.timer
 
 FC_MIXED_PORT=7890
 FC_API_PORT=9090
@@ -47,7 +54,9 @@ FC_LAN_DIRECT=on
 # 读取运行配置：逐行解析，不交给 shell —— 订阅地址里有 & 和 =，
 # 一旦 source 就会被当成命令分隔符，值被截断成空，订阅更新直接失效。
 conf_read() {
-  [ -r "$CONF" ] || return 0
+  local f="$CONF"
+  [ -r "$f" ] || { [ -r "$SETBAK" ] && f="$SETBAK"; }
+  [ -r "$f" ] || return 0
   local line k v
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line%$'\r'}
@@ -61,9 +70,78 @@ conf_read() {
       \'*\') v=${v#\'}; v=${v%\'} ;;
     esac
     printf -v "$k" '%s' "$v"
-  done < "$CONF"
+  done < "$f"
   return 0
 }
+
+conf_bak() { # 把当前设置另存到用户数据目录（重装时用来恢复订阅地址/密钥/端口）
+  [ -f "$CONF" ] || return 0
+  mkdir -p "$STATE_DIR" 2>/dev/null
+  if cp -f "$CONF" "$SETBAK.tmp" 2>/dev/null; then
+    chmod 600 "$SETBAK.tmp" 2>/dev/null
+    mv -f "$SETBAK.tmp" "$SETBAK" 2>/dev/null
+  fi
+  return 0
+}
+
+# 选点：面板里手挑的节点是 cache.db 里的运行时状态，跟着内核一起没了，
+# 只能停之前从面板 API 抄一份「组 → 当前节点」，重装起服务后照着 PUT 回去。
+sel_bak() {
+  local sec="${FC_SECRET:-}"
+  [ -n "$sec" ] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  mkdir -p "$STATE_DIR" 2>/dev/null
+  curl -fsS -m 5 -H "Authorization: Bearer $sec" "http://127.0.0.1:${FC_API_PORT:-9090}/proxies" 2>/dev/null |
+    python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)["proxies"]
+except Exception:
+    sys.exit(0)
+for k, v in d.items():
+    if v.get("type") == "Selector" and v.get("now"):
+        print("%s\t%s" % (k, v["now"]))
+' > "$SELBAK.tmp" 2>/dev/null
+  if [ -s "$SELBAK.tmp" ]; then
+    chmod 600 "$SELBAK.tmp" 2>/dev/null
+    mv -f "$SELBAK.tmp" "$SELBAK" 2>/dev/null
+  else
+    rm -f "$SELBAK.tmp" 2>/dev/null
+  fi
+  return 0
+}
+
+sel_restore() { # 重装后把上次手挑的节点放回去；新订阅里没有的组/节点跳过
+  local sec="${FC_SECRET:-}"
+  [ -r "$SELBAK" ] || return 0
+  [ -n "$sec" ] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "$SELBAK" "${FC_API_PORT:-9090}" "$sec" <<'PY' 2>/dev/null
+import sys, json, urllib.parse, urllib.request
+path, port, sec = sys.argv[1], sys.argv[2], sys.argv[3]
+ok = 0
+for line in open(path, encoding='utf-8'):
+    line = line.rstrip('\n')
+    if '\t' not in line:
+        continue
+    grp, node = line.split('\t', 1)
+    if not grp or not node:
+        continue
+    url = 'http://127.0.0.1:%s/proxies/%s' % (port, urllib.parse.quote(grp, safe=''))
+    req = urllib.request.Request(
+        url, data=json.dumps({'name': node}).encode(), method='PUT',
+        headers={'Authorization': 'Bearer ' + sec, 'Content-Type': 'application/json'})
+    try:
+        urllib.request.urlopen(req, timeout=5).read()
+        ok += 1
+    except Exception:
+        pass
+if ok:
+    print('选点: 已恢复 %d 个组' % ok)
+PY
+  return 0
+}
+
 conf_read
 
 say() { printf '%s\n' "$*"; }
@@ -101,6 +179,7 @@ conf_set() { # conf_set KEY VALUE —— 就地改键值，保留其它行
   else
     printf '%s="%s"\n' "$k" "$v" > "$CONF"
   fi
+  conf_bak
 }
 
 yaml_str() { # 生成安全的双引号 YAML 标量
@@ -193,6 +272,85 @@ dns_state_note() { # 给页面显示的一句话状态：以内核有没有真�
   fi
 }
 
+# --- 节点分组：地域组内自动挑最低延迟 -------------------------------------------
+# 设计: 「节点选择」仍是 select —— 面板里手动点哪组就用哪组；组内第一项是
+#       「自动选择」（url-test），某个节点半死时切到它即自动躲开出问题的节点。
+#       地域组按订阅里的节点名自动生成：只出现本次订阅真实存在的地区，
+#       认不出地区的节点归「其他地域」，换机场也不用改代码。
+#       顺序即优先级；两字母代码按词边界匹配，避免 tr 认领 Australia、us 认领 Russia。
+REGION_TABLE='香港#香港|Hong|(^|[^A-Za-z])HK([^A-Za-z]|)
+台湾#台湾|臺灣|台北|Taiwan|(^|[^A-Za-z])TW([^A-Za-z]|)
+日本#日本|东京|大阪|Japan|Tokyo|Osaka|(^|[^A-Za-z])JP([^A-Za-z]|)
+韩国#韩国|首尔|Korea|Seoul|(^|[^A-Za-z])KR([^A-Za-z]|)
+澳大利亚#澳大利亚|澳洲|悉尼|Australia|Sydney|(^|[^A-Za-z])AU([^A-Za-z]|)
+俄罗斯#俄罗斯|莫斯科|Russia|Moscow|(^|[^A-Za-z])RU([^A-Za-z]|)
+新加坡#新加坡|狮城|Singapore|(^|[^A-Za-z])SG([^A-Za-z]|)
+加拿大#加拿大|多伦多|温哥华|Canada|Toronto|Vancouver|(^|[^A-Za-z])CA([^A-Za-z]|)
+美国#美国|洛杉矶|圣何塞|西雅图|纽约|United States|Los Angeles|San Jose|Seattle|(^|[^A-Za-z])US([^A-Za-z]|)
+英国#英国|伦敦|Britain|London|(^|[^A-Za-z])UK([^A-Za-z]|)|(^|[^A-Za-z])GB([^A-Za-z]|)
+德国#德国|法兰克福|Germany|Frankfurt|(^|[^A-Za-z])DE([^A-Za-z]|)
+荷兰#荷兰|阿姆斯特丹|Netherlands|Amsterdam|(^|[^A-Za-z])NL([^A-Za-z]|)
+法国#法国|巴黎|France|Paris|(^|[^A-Za-z])FR([^A-Za-z]|)
+土耳其#土耳其|伊斯坦布尔|Turkey|Istanbul|(^|[^A-Za-z])TR([^A-Za-z]|)
+马来西亚#马来西亚|吉隆坡|Malaysia|Kuala Lumpur|(^|[^A-Za-z])MY([^A-Za-z]|)
+泰国#泰国|曼谷|Thailand|Bangkok|(^|[^A-Za-z])TH([^A-Za-z]|)
+越南#越南|Vietnam|(^|[^A-Za-z])VN([^A-Za-z]|)
+印度#印度|孟买|India|Mumbai|(^|[^A-Za-z])IN([^A-Za-z]|)
+巴西#巴西|圣保罗|Brazil|(^|[^A-Za-z])BR([^A-Za-z]|)
+阿根廷#阿根廷|Argentina|(^|[^A-Za-z])AR([^A-Za-z]|)'
+# 机场自带的「剩余流量/到期时间」这类提示项不是节点，不算进任何组
+REGION_PSEUDO='Expire|过期|到期|剩余|流量|套餐|官网|重置|客服|订阅|通知'
+
+sub_node_names() { # 订阅里的节点名（flow 与 block 两种写法都能取到）
+  [ -f "$STATE_DIR/sub.yaml" ] || return 0
+  sed -n 's/^.*name:[[:space:]]*"\?\([^",}[:space:]]*\)"\?.*$/\1/p' "$STATE_DIR/sub.yaml" 2>/dev/null
+}
+
+proxy_group_lines() { # write_config 的 proxy-groups 段：select 外壳 + url-test 内层
+  local names real regs="" allpat="" name pat other=0
+  names=$(sub_node_names)
+  real=$(printf '%s\n' "$names" | grep -viE "$REGION_PSEUDO")
+  if [ -n "$real" ]; then
+    while IFS='#' read -r name pat; do
+      [ -n "${name:-}" ] || continue
+      printf '%s\n' "$real" | grep -qiE "$pat" || continue
+      regs="${regs}${name}#${pat}"$'\n'
+      allpat="${allpat}${allpat:+|}${pat}"
+    done <<EOF
+$REGION_TABLE
+EOF
+    if [ -z "$allpat" ]; then
+      other=1
+    elif printf '%s\n' "$real" | grep -qiEv "$allpat"; then
+      other=1
+    fi
+  fi
+  printf '  - name: "节点选择"\n'
+  printf '    type: select\n'
+  printf '    use:\n      - sub\n'
+  printf '    proxies:\n'
+  printf '      - "自动选择"\n'
+  while IFS='#' read -r name pat; do
+    [ -n "${name:-}" ] || continue
+    printf '      - "%s"\n' "$name"
+  done <<EOF
+$regs
+EOF
+  if [ "$other" = 1 ]; then printf '      - "其他地域"\n'; fi
+  printf '      - DIRECT\n'
+  printf '  - name: "自动选择"\n    type: url-test\n    use:\n      - sub\n    url: https://www.gstatic.com/generate_204\n    interval: 300\n    tolerance: 50\n'
+  while IFS='#' read -r name pat; do
+    [ -n "${name:-}" ] || continue
+    printf '  - name: "%s"\n    type: url-test\n    use:\n      - sub\n    filter: "(?i)%s"\n    url: https://www.gstatic.com/generate_204\n    interval: 300\n    tolerance: 50\n' "$name" "$pat"
+  done <<EOF
+$regs
+EOF
+  if [ "$other" = 1 ]; then
+    printf '  - name: "其他地域"\n    type: url-test\n    use:\n      - sub\n    exclude-filter: "(?i)%s|%s"\n    url: https://www.gstatic.com/generate_204\n    interval: 300\n    tolerance: 50\n' "$allpat" "$REGION_PSEUDO"
+  fi
+  return 0
+}
+
 # --- 生成内核配置 -------------------------------------------------------------
 # 设计: 用 proxy-providers 引用订阅，内核配置由本脚本全量生成，
 #       订阅只提供 proxies，端口/密钥/面板/TUN 这些本地设置永不被订阅覆盖。
@@ -245,12 +403,7 @@ write_config() {
       echo "      url: https://www.gstatic.com/generate_204"
       echo "      interval: 300"
       echo "proxy-groups:"
-      echo "  - name: \"节点选择\""
-      echo "    type: select"
-      echo "    use:"
-      echo "      - sub"
-      echo "    proxies:"
-      echo "      - DIRECT"
+      proxy_group_lines
       # 内网地址一律直连，不依赖 geoip 数据库，离线也能正确分流
       echo "rules:"
       # 广告/追踪：域名层直接拒，不依赖 DNS 也能挡住硬编码 IP 之外的请求
@@ -497,6 +650,18 @@ fallback_off() { systemctl stop "$FALLBACK_SVC" >/dev/null 2>&1; }
 
 do_start() {
   fallback_off
+  # 纯在线包可能还没内核：启动前按本机架构补一次，补不到就明确报错
+  local have
+  if ! "$CORE" -v >/dev/null 2>&1; then
+    say "内核未就绪，按本机架构在线获取"
+    if ! core_update latest || ! "$CORE" -v >/dev/null 2>&1; then
+      err "内核获取失败：检查网络后重试，或 fnclash core install <本地内核.gz>"
+      snapshot
+      return 1
+    fi
+    have=$("$CORE" -v 2>/dev/null | head -1)
+    [ -n "$have" ] && core_note DONE "首次在线获取 $(printf '%s' "$have" | awk '{print $3}')"
+  fi
   systemctl start "$SVC" >/dev/null 2>&1
   sleep 1
   snapshot
@@ -509,6 +674,7 @@ do_start() {
 }
 
 do_stop() {
+  sel_bak   # 停之前先抄下当前选点，下次启动/重装可以放回去
   systemctl stop "$SVC" >/dev/null 2>&1
   fallback_on
   snapshot
@@ -519,10 +685,71 @@ do_restart() {
   fallback_off
   systemctl restart "$SVC" >/dev/null 2>&1
   sleep 1
+  if systemctl is-active --quiet "$SVC" 2>/dev/null; then
+    snapshot
+    say "服务已重启: 代理 ${FC_MIXED_PORT} / 面板 ${FC_API_PORT}"
+    return 0
+  fi
+  # 重启后内核没起来：留痕，别像以前那样一声不吭当成功
+  note_event RESTARTFAIL "重启后内核未在运行（代理 ${FC_MIXED_PORT} 无监听）"
   snapshot
+  err "服务未能重启: journalctl -u $SVC -n 50 --no-pager"
+  return 1
+}
+
+note_event() { # note_event <标签> <说明>：自愈与重启异常留痕，只留最近 200 条
+  mkdir -p "$STATE_DIR" 2>/dev/null
+  printf '%s\t%s\t%s\n' "$(date '+%F %T')" "$1" "${2:-}" >> "$STATE_DIR/events.log" 2>/dev/null
+  if [ -f "$STATE_DIR/events.log" ]; then
+    tail -n 200 "$STATE_DIR/events.log" > "$STATE_DIR/events.log.tmp" 2>/dev/null &&
+      mv -f "$STATE_DIR/events.log.tmp" "$STATE_DIR/events.log" 2>/dev/null
+  fi
   return 0
 }
 
+# --- 看门狗 -------------------------------------------------------------------
+# 设计: 半死的节点（TCP 连得上、数据不回）不会让内核报错，日志也看不出来；
+#       这里每 30s 从本机代理端口真出一小段流量，连续两次拿不到 204 就重启内核。
+#       本应用没在运行时一律不动手，停服务期间保持沉默，不跟人工操作抢方向盘。
+do_watchdog() {
+  local f="$STATE_DIR/watchdog.fail" code n now last
+  systemctl is-active --quiet "$SVC" 2>/dev/null || { rm -f "$f"; return 0; }
+  code=$(curl -s -o /dev/null -m 8 -w '%{http_code}' -x "http://127.0.0.1:${FC_MIXED_PORT}" \
+              https://www.gstatic.com/generate_204 2>/dev/null)
+  case "$code" in
+    204|200) rm -f "$f"; return 0 ;;
+  esac
+  n=$(cat "$f" 2>/dev/null || printf '0')
+  case "$n" in ''|*[!0-9]*) n=0 ;; esac
+  n=$((n + 1))
+  printf '%s\n' "$n" > "$f"
+  say "探活未通过（${code:-无响应}），连续 ${n} 次"
+  [ "$n" -ge 2 ] || return 0
+  rm -f "$f"
+  # 10 分钟内已经自愈过一次：这次只记不重启，避免节点长期不通时反复重启
+  now=$(date +%s)
+  last=$(cat "$STATE_DIR/watchdog.lastheal" 2>/dev/null || printf '0')
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  if [ $((now - last)) -lt 600 ]; then
+    say "10 分钟内已自愈过一次，本次只记录不重启"
+    note_event AUTOHEAL-SKIP "连续两次探活失败，但 10 分钟内已自愈过，暂不重启"
+    return 0
+  fi
+  printf '%s\n' "$now" > "$STATE_DIR/watchdog.lastheal"
+  say "连续两次探活失败，重启内核"
+  note_event AUTOHEAL "代理端口 ${FC_MIXED_PORT} 连续两次探活失败（最近 ${code:-无响应}），已自动重启内核"
+  fallback_off
+  systemctl restart "$SVC" >/dev/null 2>&1
+  sleep 2
+  snapshot
+  if systemctl is-active --quiet "$SVC" 2>/dev/null; then
+    say "已自动恢复运行"
+  else
+    note_event RESTARTFAIL "看门狗重启后内核仍未运行"
+    err "看门狗重启后内核仍未运行: journalctl -u $SVC -n 50 --no-pager"
+  fi
+  return 0
+}
 # --- 落位/安装 ---------------------------------------------------------------
 do_install() {
   local src="${TRIM_APPDEST:-$APP_DIR}"
@@ -534,26 +761,54 @@ do_install() {
   chmod +x "$APP_DIR/ui/index.cgi" 2>/dev/null
   chmod +x "$APP_DIR/core/mihomo" 2>/dev/null
 
-  # 内置内核必须与主机架构一致，否则明确报错而不是静默起不来
-  local want have
+  # 内核要能在本机跑：内置包直接用包内核；纯在线包（platform=all）包内不带内核，
+  # 首次安装按本机架构从 GitHub / 镜像取一份。取不到不算安装失败——应用照装，
+  # 页面里点「检查并更新内核」或 fnclash core install <文件> 再补。
+  local want have core_ok=0
   want=$(arch_name)
   case "$want" in
-    arm64) have=$("$CORE" -v 2>/dev/null | head -1) ;;
-    amd64) have=$("$CORE" -v 2>/dev/null | head -1) ;;
-    *)     have="" ;;
+    arm64|amd64) ;;
+    *) err "不支持的主机架构: $(uname -m)"; return 1 ;;
   esac
-  if [ -z "$have" ]; then
-    err "内置内核无法在本机执行（主机架构 $(uname -m)，包内核可能架构不符）"
-    return 1
+  have=$("$CORE" -v 2>/dev/null | head -1)
+  if [ -n "$have" ]; then
+    core_ok=1
+    say "内核: $have"
+  else
+    say "内核: 包内未内置，按 $(uname -m) 在线获取"
+    if core_update latest; then
+      have=$("$CORE" -v 2>/dev/null | head -1)
+      if [ -n "$have" ]; then
+        core_ok=1
+        say "内核: $have（首次安装在线获取）"
+        core_note DONE "首次在线获取 $(printf '%s' "$have" | awk '{print $3}')"
+      fi
+    fi
   fi
-  say "内核: $have"
 
-  # 配置文件只在首次生成，升级不覆盖用户设置
+  # 配置文件只在首次生成，升级不覆盖用户设置。
+  # 应用中心的「升级」实际是卸载+安装，/etc/fnclash 会被删掉，所以这里优先用 settings.bak 恢复：
+  # 订阅地址、面板密钥、端口、各开关都是用户已经调好的东西，不该让人重贴一遍。
   if [ ! -f "$CONF" ]; then
     mkdir -p /etc/fnclash
-    sed "s|^FC_SECRET=.*|FC_SECRET=$(gen_secret)|" "$APP_DIR/etc/fnclash.conf" > "$CONF"
-    chmod 600 "$CONF"
+    if [ -r "$SETBAK" ]; then
+      cp -f "$SETBAK" "$CONF" && chmod 600 "$CONF"
+      say "设置: 已按上次的备份恢复（订阅地址、密钥、端口）"
+    else
+      local _s
+      _s=$(gen_secret)
+      sed "s|^FC_SECRET=.*|FC_SECRET=${_s}|" "$APP_DIR/etc/fnclash.conf" > "$CONF"
+      chmod 600 "$CONF"
+    fi
   fi
+  # 回读一次：刚写进 conf 的密钥与订阅地址要立刻对本进程可见，
+  # 否则紧接着的 write_config 会把 secret 写成空串（面板变成免密）
+  conf_read
+  if [ -z "$FC_SECRET" ]; then
+    FC_SECRET=$(gen_secret)
+    conf_set FC_SECRET "$FC_SECRET"
+  fi
+  conf_bak
 
   # 面板静态文件
   rm -rf "$STATE_DIR/ui"
@@ -561,6 +816,7 @@ do_install() {
   if [ -d "$APP_DIR/panel" ]; then
     cp -a "$APP_DIR/panel"/. "$STATE_DIR/ui"/ || return 1
   fi
+  panel_cfg   # 面板 config.js 写入当前局域网地址，面板打开时后端地址已经填好
 
   # 地理库：内核用 -d $STATE_DIR 找 country.mmdb，GEOIP 规则才不会去 GitHub 下 geo 数据；
   # 只在缺失时放一次，升级不覆盖用户自己更新的版本
@@ -580,8 +836,8 @@ do_install() {
   write_config || { err "生成内核配置失败"; return 1; }
   write_env_file
 
-  # 单元随包就位（升级也走这里，保证新增的兜底单元不会漏装）
-  for u in fnclash.service fnclash-action.service fnclash-action.path fnclash-fallback.service; do
+  # 单元随包就位（升级也走这里，保证新增的兜底与看门狗单元不会漏装）
+  for u in fnclash.service fnclash-action.service fnclash-action.path fnclash-fallback.service fnclash-watchdog.service fnclash-watchdog.timer; do
     [ -f "$APP_DIR/systemd/$u" ] && cp -f "$APP_DIR/systemd/$u" /etc/systemd/system/ 2>/dev/null
   done
   systemctl stop "$FALLBACK_SVC" >/dev/null 2>&1
@@ -589,6 +845,16 @@ do_install() {
   systemctl daemon-reload 2>/dev/null
   systemctl enable "$SVC" >/dev/null 2>&1
   systemctl enable --now "$ACT_PATH" >/dev/null 2>&1
+  systemctl enable --now "$WATCH_TIMER" >/dev/null 2>&1
+  if [ "$core_ok" != "1" ]; then
+    # 无网或被墙时也把应用装好：页面照常打开，内核缺位稍后补
+    systemctl disable --now "$SVC" >/dev/null 2>&1
+    core_note FAIL "首次安装未取到内核（网络不通或被墙）：点「检查并更新内核」或 fnclash core install <文件> 补装"
+    snapshot
+    say "安装完成，但内核未就绪：打开应用页面点「检查并更新内核」，或 fnclash core install <本地内核.gz>"
+    return 0
+  fi
+
   systemctl restart "$SVC" 2>/dev/null
   sleep 1
   snapshot
@@ -601,6 +867,8 @@ do_install() {
 
   # 安装收尾先写一次状态快照：页面首次打开就该看到真实端口/开关，而不是默认值
   snapshot
+  sel_restore   # 上次手挑的节点放回去，面板点开就是原来那个节点
+  snapshot
   # 首装自检：能连通 GitHub 且有新版就换成在线版本，否则继续用包内内核；
   # 后台执行，安装结果不受网络影响
   core_bootstrap_bg
@@ -611,12 +879,15 @@ do_uninstall() {
   # 顺序: 停 path（不再触发队列）→ 停 drain → 停内核 → 撤单元
   systemctl disable --now "$ACT_PATH" >/dev/null 2>&1
   systemctl stop "$ACT_SVC" >/dev/null 2>&1
+  systemctl disable --now "$WATCH_TIMER" >/dev/null 2>&1
+  systemctl stop "$WATCH_SVC" >/dev/null 2>&1
   systemctl disable --now "$FALLBACK_SVC" >/dev/null 2>&1
   systemctl stop "$FALLBACK_SVC" >/dev/null 2>&1
+  sel_bak   # 卸之前再抄一次选点
   systemctl disable --now "$SVC" >/dev/null 2>&1
-  rm -f /etc/systemd/system/fnclash.service /etc/systemd/system/fnclash-action.service /etc/systemd/system/fnclash-action.path /etc/systemd/system/fnclash-fallback.service
+  rm -f /etc/systemd/system/fnclash.service /etc/systemd/system/fnclash-action.service /etc/systemd/system/fnclash-action.path /etc/systemd/system/fnclash-fallback.service /etc/systemd/system/fnclash-watchdog.service /etc/systemd/system/fnclash-watchdog.timer
   systemctl daemon-reload 2>/dev/null
-  systemctl reset-failed fnclash.service fnclash-action.service fnclash-action.path fnclash-fallback.service >/dev/null 2>&1
+  systemctl reset-failed fnclash.service fnclash-action.service fnclash-action.path fnclash-fallback.service fnclash-watchdog.service fnclash-watchdog.timer >/dev/null 2>&1
   rm -rf "$APP_DIR"
   # 队列里没处理完的请求一并清掉，避免重装后被执行
   rm -f "$STATE_DIR"/action/q/*.req "$STATE_DIR"/action/done/* 2>/dev/null
@@ -625,9 +896,11 @@ do_uninstall() {
   rm -rf "$STATE_DIR/ui" "$STATE_DIR/fallback" 2>/dev/null
   rm -f "$STATE_DIR"/config.yaml "$STATE_DIR"/config.yaml.tmp "$STATE_DIR"/ui.tsv "$STATE_DIR"/ui.tsv.tmp \
         "$STATE_DIR"/enabled "$STATE_DIR"/core.bootstrap "$STATE_DIR"/core.update "$STATE_DIR"/cfg.state \
-        "$STATE_DIR"/core.tmp "$STATE_DIR"/core.local "$STATE_DIR"/core.bootstrap.log 2>/dev/null
+        "$STATE_DIR"/core.tmp "$STATE_DIR"/core.local "$STATE_DIR"/core.bootstrap.log \
+        "$STATE_DIR"/watchdog.fail "$STATE_DIR"/watchdog.lastheal 2>/dev/null
   # /etc/fnclash 是本应用自己的配置（端口、密钥、镜像），属程序侧文件，卸载即删；
   # /var/lib/fnclash 是用户数据（订阅、自定义 yaml、面板副本），默认保留，--purge 才清
+  conf_bak   # 删之前再存一次：订阅地址有有效期，丢了要回机场重新取
   rm -rf /etc/fnclash
   if [ "${1:-}" = "--purge" ]; then
     rm -rf "$STATE_DIR"
@@ -638,6 +911,63 @@ do_uninstall() {
   return 0
 }
 
+lan_ip() { # 局域网 IPv4：取默认路由的出口地址，取不到再退回 hostname -I
+  local ip4=""
+  ip4=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
+  [ -n "$ip4" ] || ip4=$(hostname -I 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+\.[0-9]+\./){print $i; exit}}')
+  printf '%s' "$ip4"
+}
+global_v6() { # 第一个全局 IPv6（去掉前缀长度）；没有就返回空
+  ip -6 addr show scope global 2>/dev/null | awk '/inet6 /{print $2}' | cut -d/ -f1 | grep -v '^fe80' | head -1
+}
+
+panel_cfg() { # 面板默认后端：config.js 里写地址 + 预置「后端地址/密钥」，并给入口 HTML 加版本参数绕开缓存
+  local d="$STATE_DIR/ui" ip4 base tag
+  [ -d "$d" ] || return 0
+  ip4=$(lan_ip)
+  [ -n "$ip4" ] || return 0
+  base="http://${ip4}:${FC_API_PORT}"
+  tag=""
+  # 设计: 面板(metacubexd) 只认 localStorage 里存过的后端(url+secret)，config.js 只能预填地址，
+  #       所以这里把「后端地址 + 密钥」直接预置成一条 endpoint 并设为当前，打开面板即已登录。
+  #       密钥轮换后同一条 endpoint 会被就地更新，不会卡在 401。
+  cat > "$d/config.js.tmp" 2>/dev/null <<EOF || return 0
+window.__METACUBEXD_CONFIG__ = {
+  defaultBackendURL: '${base}',
+  githubToken: '',
+};
+(function () {
+  try {
+    var base = '${base}', sec = '${FC_SECRET}', id = 'fnclash', label = 'fnclash';
+    var list = [];
+    try { list = JSON.parse(localStorage.getItem('endpointList') || '[]'); } catch (e) { list = []; }
+    if (!Array.isArray(list)) list = [];
+    var hit = null, i;
+    for (i = 0; i < list.length; i++) {
+      if (list[i] && (list[i].id === id || list[i].url === base)) { hit = list[i]; break; }
+    }
+    if (hit) { hit.id = id; hit.url = base; hit.secret = sec; hit.label = label; }
+    else { list.push({ id: id, url: base, secret: sec, label: label }); }
+    localStorage.setItem('endpointList', JSON.stringify(list));
+    localStorage.setItem('selectedEndpoint', id);  // 面板对字符串用原样存，不走 JSON，加了引号就匹配不上 id
+  } catch (e) {}
+})();
+EOF
+  [ -s "$d/config.js.tmp" ] || return 0
+  mv -f "$d/config.js.tmp" "$d/config.js" 2>/dev/null
+  # 入口 HTML 的 config.js 引用加 ?v=<内容摘要>：mihomo 静态服务只给 Last-Modified、没有
+  # Cache-Control，浏览器容易长期抱着旧文件。按 config.js 自身内容取摘要，密钥换了、版本
+  # 换了都会变；摘要只在地址里，不暴露密钥
+  tag=$(md5sum "$d/config.js" 2>/dev/null | cut -c1-8)
+  [ -n "$tag" ] || tag=$(printf '%s' "${FC_SECRET:-nosecret}" | cut -c1-8)
+  local f
+  for f in index.html 200.html 404.html; do
+    [ -f "$d/$f" ] || continue
+    sed -i -E "s/src=\"config\.js[^\"]*\"/src=\"config.js?v=${tag}\"/g" "$d/$f" 2>/dev/null
+  done
+  return 0
+}
+
 snapshot() { # 给 CGI 读的状态快照
   local run=0 ver="" sub=""
   systemctl is-active --quiet "$SVC" && run=1
@@ -645,7 +975,7 @@ snapshot() { # 给 CGI 读的状态快照
   [ -n "$FC_SUB_URL" ] && sub="set"
   {
     printf 'RUN\t%s\n' "$run"
-    printf 'CORE\t%s\n' "${ver:-unknown}"
+    printf 'CORE\t%s\n' "${ver:-未安装（点「检查并更新内核」）}"
     printf 'MIXED\t%s\n' "$FC_MIXED_PORT"
     printf 'API\t%s\n' "$FC_API_PORT"
     printf 'SECRET\t%s\n' "$FC_SECRET"
@@ -662,8 +992,11 @@ snapshot() { # 给 CGI 读的状态快照
     printf 'DNSLAN\t%s\n' "$(dns_state_note)"
     printf 'ADBLOCK\t%s\n' "$(adblock_on && printf '开启（按内置域名库拒绝解析）' || { [ "${FC_ADBLOCK:-on}" = "on" ] && printf '未生效（缺少域名库）' || printf '关闭（不做域名过滤）'; })"
     printf 'LANDIRECT\t%s\n' "$(lan_direct_state)"
+    printf 'LANIP\t%s\n' "$(lan_ip)"
+    printf 'IPV6\t%s\n' "$(global_v6)"
     printf 'UPDATED\t%s\n' "$(date '+%F %T')"
   } > "$STATE_DIR/ui.tsv.tmp" && mv -f "$STATE_DIR/ui.tsv.tmp" "$STATE_DIR/ui.tsv"
+  panel_cfg   # 本机网段变了，面板默认后端地址跟着改
 }
 
 reload_core() { # 热重载配置，失败退回重启（服务未运行时只落配置，不拉起）
@@ -1025,6 +1358,8 @@ case "${1:-}" in
   apply)   write_config && reload_core && snapshot && say "配置已应用"; exit 0 ;;
   snapshot) snapshot; exit 0 ;;
   "action-drain") action_drain; exit 0 ;;
+  __watchdog) do_watchdog; exit 0 ;;
+  watchdog)   do_watchdog; exit 0 ;;
   sub)
     case "${2:-}" in
       set)      conf_set FC_SUB_URL "$3"; write_config && reload_core && snapshot && say "订阅已写入"; exit 0 ;;
@@ -1082,7 +1417,7 @@ case "${1:-}" in
     esac
     ;;
   "")
-    say "fnclash: start|stop|restart|status|apply|snapshot|sub|port|tun|landirect|dns|cfg(set|clear|show|test)|core(update|install|bootstrap|mirrors|info)|uninstall"
+    say "fnclash: start|stop|restart|status|apply|snapshot|sub|port|tun|landirect|dns|cfg(set|clear|show|test)|core(update|install|bootstrap|mirrors|info)|watchdog|uninstall"
     exit 1
     ;;
   *)

@@ -70,6 +70,8 @@ CFGMODE=$(val CFGMODE); [ -n "${CFGMODE:-}" ] || CFGMODE=auto
 CFGNOTE=$(val CFGNOTE)
 SUBNOTE=$(val SUBNOTE)
 SUBPROTO=$(val SUBPROTO); [ -n "${SUBPROTO:-}" ] || SUBPROTO="读取中…（正在刷新状态）"
+LANIP=$(val LANIP)
+IPV6=$(val IPV6)
 
 # --- 状态自动刷新 --------------------------------------------------------------
 # ui.tsv 由 root 侧 fnclash snapshot 生成，页面看不到它是否已经过期：升级后旧快照里
@@ -90,7 +92,7 @@ ui_refresh_if_stale() {
   # 只在快照「缺键」或「两分钟没更新」时补刷一次：页面每 4 秒轮询一次，
   # 若按秒级阈值判过期，就会每两轮触发一次 root 动作，纯属空转（实测每 8 秒一次）
   miss=$(awk -F'\t' '{seen[$1]=1}
-        END{split("RUN MIXED TUN FALLBACK DNSLAN ADBLOCK LANDIRECT",k," ")
+        END{split("RUN MIXED TUN FALLBACK DNSLAN ADBLOCK LANDIRECT LANIP IPV6",k," ")
             for(i in k) if(!(k[i] in seen)) {print 1; exit}}' "$TSV" 2>/dev/null)
   if [ "${miss:-0}" != "1" ] && [ $((now - mt)) -lt 120 ]; then return 0; fi
   [ $((now - last)) -lt 30 ] && return 0
@@ -242,7 +244,7 @@ render() {
   fi
   # 替换值先算好：每行每字段各开一个子 shell 在 ARM 上要几十秒，页面就是这段时间的白屏
   local v_runc v_core v_mixed v_api v_secret v_dns v_ad v_lan v_cfgmode v_fb v_tun v_subst v_suburl
-  local v_corenote v_coreupd v_cfgnote v_subupd v_subnote v_subproto v_subnotestyle
+  local v_corenote v_coreupd v_cfgnote v_subupd v_subnote v_subproto v_subnotestyle v_lanip v_v6addr
   v_runc=$([ "$RUN" = "1" ] && echo ok || echo "")
   v_core=$(h "$CORE")
   v_mixed=$(h "$MIXED")
@@ -263,6 +265,8 @@ render() {
   v_subnote=$(h "${SUBNOTE:-}")
   v_subproto=$(h "$SUBPROTO")
   v_subnotestyle=$([ -n "${SUBNOTE:-}" ] && echo "" || echo "display:none")
+  v_lanip=$(h "${LANIP:-}")
+  v_v6addr=$(h "${IPV6:-}")
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line//"{{RUN}}"/$runword}
     line=${line//"{{RUN_CLASS}}"/$v_runc}
@@ -284,6 +288,8 @@ render() {
     line=${line//"{{SUBUPD}}"/$v_subupd}
     line=${line//"{{SUBNOTE}}"/$v_subnote}
     line=${line//"{{SUBPROTO}}"/$v_subproto}
+    line=${line//"{{LANIP}}"/$v_lanip}
+    line=${line//"{{IPV6}}"/$v_v6addr}
     line=${line//"{{SUBNOTE_STYLE}}"/$v_subnotestyle}
     line=${line//"{{TOKEN}}"/$TOKEN}
     line=${line//"{{MSG_BLOCK}}"/$msgblock}
