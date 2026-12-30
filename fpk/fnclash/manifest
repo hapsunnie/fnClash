@@ -1,7 +1,7 @@
 appname       = fnclash
-version       = 1.0.17
+version       = 1.0.20
 display_name  = Clash 代理
-desc          = 在 NAS 上跑 Clash(Mihomo) 代理内核，替代 Docker 部署方式。<br>内置官方内核与 metacubexd 面板：装完即用、首装不依赖外网；能连通 GitHub 时自动换成更新的内核，不通就用包内版本。面板里管节点、规则、连接与日志；局域网设备把代理指向 NAS 的代理端口即可。<br>支持导入完整 Clash yaml、TUN 接管本机流量开关、订阅定时更新，以及内核手动更新（不必重装应用）。<br>停止服务时自动把代理端口切成直连兜底，指向它的局域网设备不会因为停服务而断网。<br>还能当局域网 DNS 用：干净解析（DoH 上游、返回真实 IP）+ 广告域名直接拒解析，设备只换解析、流量照旧直连或走代理。
+desc          = 在 NAS 上跑 Clash(Mihomo) 代理内核，替代 Docker 部署方式。<br>内置官方内核与 metacubexd 面板：装完即用、首装不依赖外网；能连通 GitHub 时自动换成更新的内核，不通就用包内版本。面板里管节点、规则、连接与日志；局域网设备把代理指向 NAS 的代理端口即可。<br>支持导入完整 Clash yaml、TUN 接管本机流量开关、订阅定时更新，以及内核手动更新（不必重装应用）。<br>停止服务时自动把代理端口切成直连兜底，指向它的局域网设备不会因为停服务而断网。<br>还能当局域网 DNS 用：干净解析（DoH 上游、返回真实 IP）+ 广告域名直接拒解析，设备只换解析、流量照旧直连或走代理；误杀时可在应用里按域名加白名单放行，不必关掉拦截。
 platform      = all
 source        = thirdparty
 maintainer    = hapsunnie

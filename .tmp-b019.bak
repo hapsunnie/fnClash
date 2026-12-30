@@ -1,0 +1,2172 @@
+#!/bin/bash
+# =============================================================================
+#  fnclash · Clash(Mihomo) 代理服务控制脚本
+#  目录约定:
+#    /usr/local/fnclash/bin/fnclash     本脚本
+#    /usr/local/fnclash/core/mihomo     内置内核（随包架构）
+#    /usr/local/fnclash/panel/          metacubexd 面板静态文件
+#    /etc/fnclash/fnclash.conf          运行配置
+#    /var/lib/fnclash/                  运行状态: config.yaml / sub.yaml / ui / action
+#  边界: 只动本应用自有目录与 fnclash.service 自有单元，不碰系统其它服务
+# =============================================================================
+set -u
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 022
+
+APP_DIR=/usr/local/fnclash
+STATE_DIR=/var/lib/fnclash
+CONF=/etc/fnclash/fnclash.conf
+# 用户设置备份：/etc/fnclash 属程序侧、卸载即删，而订阅地址有有效期、过期要重新获取，
+# 丢了就得回机场后台重贴一次。所以每次改设置都往用户数据目录留一份，重装时按它恢复。
+SETBAK=/var/lib/fnclash/settings.bak
+# 选点备份：面板里手挑的节点也存在用户数据目录，重装后照着恢复，不让人重新挑一遍
+SELBAK=/var/lib/fnclash/selection.bak
+CORE="$APP_DIR/core/mihomo"
+SVC=fnclash.service
+ACT_SVC=fnclash-action.service
+ACT_PATH=fnclash-action.path
+FALLBACK_SVC=fnclash-fallback.service
+WATCH_SVC=fnclash-watchdog.service
+WATCH_TIMER=fnclash-watchdog.timer
+
+FC_MIXED_PORT=7890
+FC_API_PORT=9090
+FC_API_BIND=0.0.0.0
+FC_ALLOW_LAN=on
+FC_TUN=off
+FC_SUB_URL=""
+FC_SUB_INTERVAL=86400
+# 订阅源槽：多机场各自独立缓存，只有「当前生效槽」会被交给内核
+FC_SUB_N=4
+FC_SUB_ACTIVE=0
+FC_SUB_1_NAME=""; FC_SUB_1_URL=""; FC_SUB_1_KIND=""
+FC_SUB_2_NAME=""; FC_SUB_2_URL=""; FC_SUB_2_KIND=""
+FC_SUB_3_NAME=""; FC_SUB_3_URL=""; FC_SUB_3_KIND=""
+FC_SUB_4_NAME=""; FC_SUB_4_URL=""; FC_SUB_4_KIND=""
+FC_SECRET=""
+FC_GH_MIRRORS="https://ghproxy.net/ https://ghfast.top/ https://gh-proxy.com/"
+FC_CFG_MODE=auto
+# 停止服务时是否用「直连兜底」接管代理端口：on = 停服务后端口仍在，设备走直连不断网；off = 停服务即关端口
+FC_FALLBACK=on
+# 局域网 DNS：on = 内核在 53 端口对外提供 DNS（enhanced-mode normal，返回真实 IP），
+#            局域网设备的 DNS 指到本机即可获得干净解析与广告拦截；off = 不对外提供 DNS
+FC_DNS_LAN=off
+# 广告/追踪域名拦截：on = 用内置 geosite 广告库在 DNS 层直接拒绝解析（设备拿不到地址，连接不会发起）
+FC_ADBLOCK=on
+# 广告拦截白名单：广告库命中必然有误杀，误杀时按域名放行、不用关总开关。
+#   存 /var/lib/fnclash/adwl.txt（一行一个域名、# 开头是注释），DNS 与分流两层同时放行。
+FC_ADWL_MAX=200
+ADWL_FILE="$STATE_DIR/adwl.txt"
+# 内核不认 PASS 时的降级标记：白名单域名改为直连放行（见 adwl_rule_lines）
+ADWL_NOPASS="$STATE_DIR/adwl.nopass"
+# 局域网直连：on = 内网/私有地址（含本机 NAS 自己的地址）一律直连，不送进代理节点。
+#   设备把代理指向本机后，打开本机端口上的应用（飞牛 App 打开各类应用、本机服务页）
+#   会被当成代理目标交给机场节点，节点回连私有地址必然超时；开着这个开关就不会。
+FC_LAN_DIRECT=on
+# 读取运行配置：逐行解析，不交给 shell —— 订阅地址里有 & 和 =，
+# 一旦 source 就会被当成命令分隔符，值被截断成空，订阅更新直接失效。
+conf_read() {
+  local f="$CONF"
+  [ -r "$f" ] || { [ -r "$SETBAK" ] && f="$SETBAK"; }
+  [ -r "$f" ] || return 0
+  local line k v
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    case "$line" in ''|\#*) continue ;; esac
+    case "$line" in *=*) ;; *) continue ;; esac
+    k=${line%%=*}
+    case "$k" in FC_[A-Z0-9_]*) ;; *) continue ;; esac
+    v=${line#*=}
+    case "$v" in
+      \"*\") v=${v#\"}; v=${v%\"} ;;
+      \'*\') v=${v#\'}; v=${v%\'} ;;
+    esac
+    printf -v "$k" '%s' "$v"
+  done < "$f"
+  return 0
+}
+
+conf_bak() { # 把当前设置另存到用户数据目录（重装时用来恢复订阅地址/密钥/端口）
+  [ -f "$CONF" ] || return 0
+  mkdir -p "$STATE_DIR" 2>/dev/null
+  if cp -f "$CONF" "$SETBAK.tmp" 2>/dev/null; then
+    chmod 600 "$SETBAK.tmp" 2>/dev/null
+    mv -f "$SETBAK.tmp" "$SETBAK" 2>/dev/null
+  fi
+  return 0
+}
+
+# 选点：面板里手挑的节点是 cache.db 里的运行时状态，跟着内核一起没了，
+# 只能停之前从面板 API 抄一份「组 → 当前节点」，重装起服务后照着 PUT 回去。
+sel_bak() { # sel_bak [目标文件]：默认写全局 selection.bak；传路径时写进该订阅源自己的选点文件
+  local dst="${1:-$SELBAK}"
+  local sec="${FC_SECRET:-}"
+  [ -n "$sec" ] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  mkdir -p "$STATE_DIR" 2>/dev/null
+  [ -d "$(dirname "$dst")" ] || mkdir -p "$(dirname "$dst")" 2>/dev/null
+  curl -fsS -m 5 -H "Authorization: Bearer $sec" "http://127.0.0.1:${FC_API_PORT:-9090}/proxies" 2>/dev/null |
+    python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)["proxies"]
+except Exception:
+    sys.exit(0)
+for k, v in d.items():
+    if v.get("type") == "Selector" and v.get("now"):
+        print("%s\t%s" % (k, v["now"]))
+' > "$dst.tmp" 2>/dev/null
+  if [ -s "$dst.tmp" ]; then
+    chmod 600 "$dst.tmp" 2>/dev/null
+    mv -f "$dst.tmp" "$dst" 2>/dev/null
+  else
+    rm -f "$dst.tmp" 2>/dev/null
+  fi
+  return 0
+}
+
+sel_restore() { # sel_restore [选点文件]：重装/切源后把上次手挑的节点放回去；新订阅里没有的组/节点跳过
+  local path="${1:-$SELBAK}"
+  local sec="${FC_SECRET:-}"
+  [ -r "$path" ] || return 0
+  [ -n "$sec" ] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "$path" "${FC_API_PORT:-9090}" "$sec" <<'PY' 2>/dev/null
+import sys, json, urllib.parse, urllib.request
+path, port, sec = sys.argv[1], sys.argv[2], sys.argv[3]
+ok = 0
+for line in open(path, encoding='utf-8'):
+    line = line.rstrip('\n')
+    if '\t' not in line:
+        continue
+    grp, node = line.split('\t', 1)
+    if not grp or not node:
+        continue
+    url = 'http://127.0.0.1:%s/proxies/%s' % (port, urllib.parse.quote(grp, safe=''))
+    req = urllib.request.Request(
+        url, data=json.dumps({'name': node}).encode(), method='PUT',
+        headers={'Authorization': 'Bearer ' + sec, 'Content-Type': 'application/json'})
+    try:
+        urllib.request.urlopen(req, timeout=5).read()
+        ok += 1
+    except Exception:
+        pass
+if ok:
+    print('选点: 已恢复 %d 个组' % ok)
+PY
+  return 0
+}
+
+conf_read
+
+say() { printf '%s\n' "$*"; }
+err() { printf '[x] %s\n' "$*" >&2; }
+
+arch_name() {
+  case "$(uname -m)" in
+    aarch64|arm64) echo arm64 ;;
+    x86_64|amd64)  echo amd64 ;;
+    *)             uname -m ;;
+  esac
+}
+
+gen_secret() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 12
+  else
+    { cat /proc/sys/kernel/random/uuid 2>/dev/null || date +%s%N; } | tr -d '-' | cut -c1-24
+  fi
+}
+
+conf_set() { # conf_set KEY VALUE —— 就地改键值，保留其它行
+  local k="$1" v="$2"
+  [ -d "$(dirname "$CONF")" ] || mkdir -p "$(dirname "$CONF")"
+  # 值统一写成 KEY="value"：配置由 conf_read 逐行解析（不走 shell），
+  # 订阅地址里的 & 和 = 因此不会再被截断；旧的无引号写法同样能读。
+  local esc_v
+  esc_v=$(printf '%s' "$v" | sed -e 's/[&|]/\\&/g')
+  if [ -f "$CONF" ]; then
+    if grep -q "^${k}=" "$CONF"; then
+      sed -i "s|^${k}=.*|${k}=\"${esc_v}\"|" "$CONF"
+    else
+      printf '%s="%s"\n' "$k" "$v" >> "$CONF"
+    fi
+  else
+    printf '%s="%s"\n' "$k" "$v" > "$CONF"
+  fi
+  conf_bak
+}
+
+yaml_str() { # 生成安全的双引号 YAML 标量
+  printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+}
+
+# --- 局域网 DNS：干净解析 + 广告拦截 ------------------------------------------
+# 设计: DNS 由内核自己的 DNS 模块提供，enhanced-mode 用 normal（返回真实 IP，不是 fake-ip），
+#       否则局域网设备会拿到 198.18.x.x 这种假地址、除了走代理之外哪儿也去不了。
+#       解析走可信上游（DoH 优先）不被投毒；广告/追踪域名在内核 DNS 层直接回 REFUSED，
+#       设备连地址都拿不到，也就不会发起连接。
+#       这只换「解析」：设备流量该直连还是直连、该走代理还走代理，和代理无关。
+DNS_PORT=53
+
+dns_lan_on() { [ "${FC_DNS_LAN:-off}" = "on" ]; }
+adblock_on() { [ "${FC_ADBLOCK:-on}" = "on" ] && [ -f "$STATE_DIR/geosite.dat" ]; }
+lan_direct_on() { [ "${FC_LAN_DIRECT:-on}" = "on" ]; }
+
+# --- 广告拦截白名单 -----------------------------------------------------------
+# 设计: 广告库命中就拒，必然有误杀（登录、支付、跳转常被同 CDN 域名连坐）。白名单按
+#       「域名后缀」放行：填 example.com，它的子域一起放行。
+#       放行要打两层，缺一层就会出现「解析通了、连接还是被拒」：
+#         DNS 层  —— nameserver-policy 里把该域名指回干净上游，且必须排在
+#                    geosite:category-ads-all 之前（内核按书写顺序取首条命中）
+#         分流层  —— rules 段在 GEOSITE,…,REJECT 之前插 DOMAIN-SUFFIX,域,PASS
+#                    （PASS = 跳过这条继续往下匹配，等于「当它没被拦」）
+#       内核若不认 PASS，整体降级为直连（落 adwl.nopass 标记），宁可少拐一道也不能起不来。
+adwl_domains() { # 归一化后的白名单域名：去注释、去空白、去 *. +. 前缀、小写去重
+  local f="${1:-$ADWL_FILE}"
+  [ -s "$f" ] || return 0
+  awk '
+    {
+      sub(/#.*/, ""); gsub(/[ \t\r]/, "")
+      if ($0 == "") next
+      sub(/^[*+]+/, ""); sub(/^\.+/, "")
+      d = tolower($0)
+      if (d !~ /^[a-z0-9]/ || d !~ /\./) next
+      if (d !~ /^[a-z0-9.-]+$/) next
+      if (d ~ /^[0-9.]+$/) next
+      if (seen[d]++) next
+      print d
+    }
+  ' "$f" 2>/dev/null
+}
+
+adwl_count() {
+  local n
+  n=$(adwl_domains | wc -l)
+  case "$n" in ''|*[!0-9]*) n=0 ;; esac
+  printf '%s' "$n"
+}
+
+adwl_policy_lines() { # dns.nameserver-policy 的白名单条目（调用方负责排在 geosite 之前）
+  local d
+  adwl_domains | while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    printf '    "+.%s":\n' "$d"
+    printf '      - https://doh.pub/dns-query\n'
+    printf '      - https://dns.alidns.com/dns-query\n'
+    printf '      - 223.5.5.5\n'
+    printf '      - 119.29.29.29\n'
+  done
+}
+
+adwl_rule_lines() { # rules 段的放行行（两空格缩进；compose_cfg 会按原文缩进自行改写）
+  local tgt=PASS
+  [ -f "$ADWL_NOPASS" ] && tgt=DIRECT
+  adwl_domains | sed -e "s/^/  - DOMAIN-SUFFIX,/" -e "s/\$/,${tgt}/"
+}
+
+adwl_state_note() {
+  local n
+  n=$(adwl_count)
+  if [ "$n" = "0" ]; then printf '未设白名单'; else printf '已放行 %s 个域名' "$n"; fi
+}
+
+adblock_state_note() { # 「广告拦截」那一行的人话：带上白名单条数
+  if ! adblock_on; then
+    if [ "${FC_ADBLOCK:-on}" = "on" ]; then printf '未生效（缺少域名库）'; else printf '关闭（不做域名过滤）'; fi
+    return 0
+  fi
+  local n
+  n=$(adwl_count)
+  if [ "$n" = "0" ]; then
+    printf '开启（按内置域名库拒绝解析）'
+  else
+    printf '开启（按内置域名库拒绝解析，白名单放行 %s 个域名）' "$n"
+  fi
+}
+
+adwl_del_one() { # 按域名删一行，保留其它行原样（注释与排版不动）
+  local d t
+  d=$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')
+  [ -n "$d" ] || return 0
+  [ -f "$ADWL_FILE" ] || return 0
+  t="$ADWL_FILE.tmp"
+  awk -v d="$d" '
+    { l=$0; c=l; sub(/#.*/,"",c); gsub(/[ \t\r]/,"",c)
+      sub(/^[*+]+/,"",c); sub(/^\.+/,"",c)
+      if (tolower(c) == d) next
+      print l }
+  ' "$ADWL_FILE" > "$t" 2>/dev/null && mv -f "$t" "$ADWL_FILE" 2>/dev/null
+  return 0
+}
+
+adwl_apply_stored() { # 生成配置 → 内核 -t 自检（报错里提到 PASS 就降级直连）→ 生效
+  local n out
+  n=$(adwl_count)
+  write_config || { err "生成配置失败"; return 1; }
+  if [ "$n" != "0" ] && [ ! -f "$ADWL_NOPASS" ]; then
+    if ! out=$(cfg_test_file "$STATE_DIR/config.yaml" 2>&1); then
+      case "$out" in
+        *PASS*)
+          # 内核不认 PASS 这个目标：整体降级为直连放行。宁可少拐一道，也不能起不来。
+          : > "$ADWL_NOPASS" 2>/dev/null
+          write_config || { err "生成配置失败"; return 1; }
+          ;;
+        *)
+          err "配置校验未通过，白名单未生效"
+          printf '%s\n' "$out" | grep -v '^$' | tail -2 | sed 's/^/[t] /' >&2
+          return 1
+          ;;
+      esac
+    fi
+  fi
+  reload_core
+  snapshot
+  return 0
+}
+
+adwl_begin() { # 改动前留底，失败好回滚
+  cp -f "$ADWL_FILE" "$ADWL_FILE.prev" 2>/dev/null
+  [ -f "$ADWL_FILE.prev" ] || : > "$ADWL_FILE.prev" 2>/dev/null
+  return 0
+}
+
+adwl_finish() { # 改动后统一收口：生效成功就丢底，失败按底回滚并重写配置
+  if adwl_apply_stored; then rm -f "$ADWL_FILE.prev" 2>/dev/null; return 0; fi
+  if [ -f "$ADWL_FILE.prev" ]; then mv -f "$ADWL_FILE.prev" "$ADWL_FILE" 2>/dev/null; fi
+  write_config
+  err "白名单改动已回滚（内核没有接受新配置）"
+  return 1
+}
+
+adwl_set_from_file() { # 整份覆盖（页面提交走这里）
+  local src="$1" size n
+  [ -f "$src" ] || { err "白名单内容不存在"; return 1; }
+  size=$(wc -c < "$src" 2>/dev/null)
+  case "$size" in ''|*[!0-9]*) size=0 ;; esac
+  if [ "$size" -gt 65536 ]; then err "白名单超过 64 KB，请精简后再提交"; return 1; fi
+  n=$(adwl_domains "$src" | wc -l)
+  case "$n" in ''|*[!0-9]*) n=0 ;; esac
+  if [ "$n" -gt "$FC_ADWL_MAX" ]; then err "白名单超过 ${FC_ADWL_MAX} 条，请精简后再提交"; return 1; fi
+  mkdir -p "$STATE_DIR" || return 1
+  adwl_begin
+  cp -f "$src" "$ADWL_FILE.tmp" || { rm -f "$ADWL_FILE.tmp"; return 1; }
+  mv -f "$ADWL_FILE.tmp" "$ADWL_FILE" || return 1
+  adwl_finish
+}
+
+lan_rule_lines() { # 内网强制直连规则（rules 段子项，两空格缩进，带 no-resolve 免去额外 DNS）
+  echo "  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"
+  echo "  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"
+  echo "  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve"
+  echo "  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"
+  echo "  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"
+  echo "  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve"
+  echo "  - IP-CIDR6,::1/128,DIRECT,no-resolve"
+  echo "  - IP-CIDR6,fc00::/7,DIRECT,no-resolve"
+  echo "  - IP-CIDR6,fe80::/10,DIRECT,no-resolve"
+  echo "  - DOMAIN-SUFFIX,local,DIRECT"
+  echo "  - DOMAIN-SUFFIX,lan,DIRECT"
+  echo "  - DOMAIN-SUFFIX,5ddd.com,DIRECT"   # 飞牛远程访问域名（公网解析为 127.0.0.1，直连即失败，不必送去境外节点）
+}
+
+lan_direct_state() { # 给页面显示的一句话状态
+  if lan_direct_on; then
+    printf '开启（内网与本机地址直连，不进代理）'
+  else
+    printf '关闭（内网地址也按代理规则处理）'
+  fi
+}
+
+dns_port_owner() { # 53 端口上已有的监听者（空 = 空闲）；内核自己占了不算冲突
+  { ss -lunp 2>/dev/null; ss -ltnp 2>/dev/null; } | grep -E "[:.]${DNS_PORT}[[:space:]]" 2>/dev/null | grep -v -i 'mihomo' | head -1
+}
+
+emit_dns_block() { # 输出权威 dns 段（顶格，自动生成与 yaml 导入共用）
+  local owner
+  echo "dns:"
+  echo "  enable: true"
+  if dns_lan_on; then
+    owner=$(dns_port_owner)
+    if [ -z "$owner" ]; then
+      echo "  listen: 0.0.0.0:${DNS_PORT}"
+    fi
+  fi
+  echo "  ipv6: false"
+  echo "  enhanced-mode: normal"
+  echo "  nameserver:"
+  echo "    - https://doh.pub/dns-query"
+  echo "    - https://dns.alidns.com/dns-query"
+  echo "    - 223.5.5.5"
+  echo "    - 119.29.29.29"
+  if adblock_on; then
+    echo "  nameserver-policy:"
+    # 白名单必须写在 geosite 之前：内核按书写顺序取首条命中，写在后面等于没写
+    adwl_policy_lines
+    echo "    \"geosite:category-ads-all\":"
+    echo "      - rcode://refused"
+  fi
+  # 代理服务器域名用它解析：不用 127.0.0.1:53 自指，否则 TUN 的 dns-hijack any:53
+  # 会把这条查询再劫持回自己，形成回环、节点域名解析卡死
+  echo "  proxy-server-nameserver:"
+  echo "    - 223.5.5.5"
+  echo "    - 119.29.29.29"
+}
+
+dns_state_note() { # 给页面显示的一句话状态：以内核有没有真的在 53 上监听为准，不看配置意图
+  local owner
+  if ! dns_lan_on; then printf '关闭（不对外提供解析）'; return 0; fi
+  if ! systemctl is-active --quiet "$SVC" 2>/dev/null; then
+    printf '待启动（服务当前未运行）'; return 0
+  fi
+  if { ss -lunp 2>/dev/null; ss -ltnp 2>/dev/null; } | grep -E "[:.]${DNS_PORT}[[:space:]]" | grep -qi 'mihomo'; then
+    printf '开启（本机 0.0.0.0:%s，返回真实 IP）' "$DNS_PORT"
+    return 0
+  fi
+  owner=$(dns_port_owner)
+  if [ -n "$owner" ]; then
+    printf '未生效（%s 端口被其它服务占用，未被内核接管）' "$DNS_PORT"
+  else
+    printf '未生效（内核尚未监听 %s，重新应用一次即可）' "$DNS_PORT"
+  fi
+}
+
+# --- 节点分组：地域组内自动挑最低延迟 -------------------------------------------
+# 设计: 「节点选择」仍是 select —— 面板里手动点哪组就用哪组；组内第一项是
+#       「自动选择」（url-test），某个节点半死时切到它即自动躲开出问题的节点。
+#       地域组按订阅里的节点名自动生成：只出现本次订阅真实存在的地区，
+#       认不出地区的节点归「其他地域」，换机场也不用改代码。
+#       顺序即优先级；两字母代码按词边界匹配，避免 tr 认领 Australia、us 认领 Russia。
+REGION_TABLE='香港#香港|Hong|(^|[^A-Za-z])HK([^A-Za-z]|)
+台湾#台湾|臺灣|台北|Taiwan|(^|[^A-Za-z])TW([^A-Za-z]|)
+日本#日本|东京|大阪|Japan|Tokyo|Osaka|(^|[^A-Za-z])JP([^A-Za-z]|)
+韩国#韩国|首尔|Korea|Seoul|(^|[^A-Za-z])KR([^A-Za-z]|)
+澳大利亚#澳大利亚|澳洲|悉尼|Australia|Sydney|(^|[^A-Za-z])AU([^A-Za-z]|)
+俄罗斯#俄罗斯|莫斯科|Russia|Moscow|(^|[^A-Za-z])RU([^A-Za-z]|)
+新加坡#新加坡|狮城|Singapore|(^|[^A-Za-z])SG([^A-Za-z]|)
+加拿大#加拿大|多伦多|温哥华|Canada|Toronto|Vancouver|(^|[^A-Za-z])CA([^A-Za-z]|)
+美国#美国|洛杉矶|圣何塞|西雅图|纽约|United States|Los Angeles|San Jose|Seattle|(^|[^A-Za-z])US([^A-Za-z]|)
+英国#英国|伦敦|Britain|London|(^|[^A-Za-z])UK([^A-Za-z]|)|(^|[^A-Za-z])GB([^A-Za-z]|)
+德国#德国|法兰克福|Germany|Frankfurt|(^|[^A-Za-z])DE([^A-Za-z]|)
+荷兰#荷兰|阿姆斯特丹|Netherlands|Amsterdam|(^|[^A-Za-z])NL([^A-Za-z]|)
+法国#法国|巴黎|France|Paris|(^|[^A-Za-z])FR([^A-Za-z]|)
+土耳其#土耳其|伊斯坦布尔|Turkey|Istanbul|(^|[^A-Za-z])TR([^A-Za-z]|)
+马来西亚#马来西亚|吉隆坡|Malaysia|Kuala Lumpur|(^|[^A-Za-z])MY([^A-Za-z]|)
+泰国#泰国|曼谷|Thailand|Bangkok|(^|[^A-Za-z])TH([^A-Za-z]|)
+越南#越南|Vietnam|(^|[^A-Za-z])VN([^A-Za-z]|)
+印度#印度|孟买|India|Mumbai|(^|[^A-Za-z])IN([^A-Za-z]|)
+巴西#巴西|圣保罗|Brazil|(^|[^A-Za-z])BR([^A-Za-z]|)
+阿根廷#阿根廷|Argentina|(^|[^A-Za-z])AR([^A-Za-z]|)'
+# 机场自带的「剩余流量/到期时间」这类提示项不是节点，不算进任何组
+REGION_PSEUDO='Expire|过期|到期|剩余|流量|套餐|官网|重置|客服|订阅|通知'
+
+sub_node_names() { # 订阅里的节点名（flow 与 block 两种写法都能取到）
+  [ -f "$STATE_DIR/sub.yaml" ] || return 0
+  sed -n 's/^.*name:[[:space:]]*"\?\([^",}[:space:]]*\)"\?.*$/\1/p' "$STATE_DIR/sub.yaml" 2>/dev/null
+}
+
+proxy_group_lines() { # write_config 的 proxy-groups 段：select 外壳 + url-test 内层
+  local names real regs="" allpat="" name pat other=0
+  names=$(sub_node_names)
+  real=$(printf '%s\n' "$names" | grep -viE "$REGION_PSEUDO")
+  if [ -n "$real" ]; then
+    while IFS='#' read -r name pat; do
+      [ -n "${name:-}" ] || continue
+      printf '%s\n' "$real" | grep -qiE "$pat" || continue
+      regs="${regs}${name}#${pat}"$'\n'
+      allpat="${allpat}${allpat:+|}${pat}"
+    done <<EOF
+$REGION_TABLE
+EOF
+    if [ -z "$allpat" ]; then
+      other=1
+    elif printf '%s\n' "$real" | grep -qiEv "$allpat"; then
+      other=1
+    fi
+  fi
+  printf '  - name: "节点选择"\n'
+  printf '    type: select\n'
+  printf '    use:\n      - sub\n'
+  printf '    proxies:\n'
+  printf '      - "自动选择"\n'
+  while IFS='#' read -r name pat; do
+    [ -n "${name:-}" ] || continue
+    printf '      - "%s"\n' "$name"
+  done <<EOF
+$regs
+EOF
+  if [ "$other" = 1 ]; then printf '      - "其他地域"\n'; fi
+  printf '      - DIRECT\n'
+  printf '  - name: "自动选择"\n    type: url-test\n    use:\n      - sub\n    url: https://www.gstatic.com/generate_204\n    interval: 300\n    tolerance: 50\n'
+  while IFS='#' read -r name pat; do
+    [ -n "${name:-}" ] || continue
+    printf '  - name: "%s"\n    type: url-test\n    use:\n      - sub\n    filter: "(?i)%s"\n    url: https://www.gstatic.com/generate_204\n    interval: 300\n    tolerance: 50\n' "$name" "$pat"
+  done <<EOF
+$regs
+EOF
+  if [ "$other" = 1 ]; then
+    printf '  - name: "其他地域"\n    type: url-test\n    use:\n      - sub\n    exclude-filter: "(?i)%s|%s"\n    url: https://www.gstatic.com/generate_204\n    interval: 300\n    tolerance: 50\n' "$allpat" "$REGION_PSEUDO"
+  fi
+  return 0
+}
+
+# --- 生成内核配置 -------------------------------------------------------------
+# 设计: 用 proxy-providers 引用订阅，内核配置由本脚本全量生成，
+#       订阅只提供 proxies，端口/密钥/面板/TUN 这些本地设置永不被订阅覆盖。
+write_config() {
+  mkdir -p "$STATE_DIR" || return 1
+  local tpl="$STATE_DIR/config.yaml.tmp"
+  # 自定义 yaml 模式：原文在 custom.yaml（不在这里改写），
+  # 只用它的内容再加补齐的接入行拼出 config.yaml，保证面板/API 仍可用
+  if [ "$FC_CFG_MODE" = "yaml" ] && [ -f "$STATE_DIR/custom.yaml" ]; then
+    compose_cfg "$STATE_DIR/custom.yaml" "$tpl" || return 1
+    mv -f "$tpl" "$STATE_DIR/config.yaml"
+    return 0
+  fi
+  # 当前源若是「本机 / 导入的 yaml」且自带 proxy-groups 或 rules，就把那一份整份生效
+  local _as="${FC_SUB_ACTIVE:-0}"
+  if slot_ok "$_as" && slot_full "$_as"; then
+    compose_cfg "$(slot_file "$_as")" "$tpl" || return 1
+    mv -f "$tpl" "$STATE_DIR/config.yaml"
+    return 0
+  fi
+  {
+    echo "# fnclash · 由控制脚本生成，请勿手改（改 $CONF 后执行 fnclash apply）"
+    echo "mixed-port: ${FC_MIXED_PORT}"
+    echo "allow-lan: $([ "$FC_ALLOW_LAN" = "on" ] && echo true || echo false)"
+    echo "bind-address: \"*\""
+    echo "mode: rule"
+    echo "log-level: warning"
+    echo "ipv6: true"
+    echo "unified-delay: true"
+    echo "tcp-concurrent: true"
+    echo "external-controller: ${FC_API_BIND}:${FC_API_PORT}"
+    echo "secret: $(yaml_str "$FC_SECRET")"
+    echo "external-ui: ui"
+    echo "profile:"
+    echo "  store-selected: true"
+    echo "  store-fake-ip: true"
+    emit_dns_block
+    if [ "$FC_TUN" = "on" ]; then
+      echo "tun:"
+      echo "  enable: true"
+      echo "  stack: system"
+      echo "  dns-hijack:"
+      echo "    - any:53"
+      echo "  auto-route: true"
+      echo "  auto-redirect: false"
+      echo "  auto-detect-interface: true"
+    fi
+    # 内核只读本地这一份：订阅由控制脚本按槽拉取、校验、落盘（见「订阅源槽」一节），
+    # 内核自己不联网、也没有第二份 provider，切源只换 sub.yaml 的内容。
+    if [ -n "$FC_SUB_URL" ] && [ -s "$STATE_DIR/sub.yaml" ]; then
+      echo "proxy-providers:"
+      echo "  sub:"
+      echo "    type: file"
+      echo "    path: ./sub.yaml"
+      echo "    health-check:"
+      echo "      enable: true"
+      echo "      url: https://www.gstatic.com/generate_204"
+      echo "      interval: 300"
+      echo "proxy-groups:"
+      proxy_group_lines
+      # 内网地址一律直连，不依赖 geoip 数据库，离线也能正确分流
+      echo "rules:"
+      # 广告/追踪：域名层直接拒，不依赖 DNS 也能挡住硬编码 IP 之外的请求；
+      # 白名单域名排在它前面放行（PASS=跳过本条继续往下匹配），等于「当它没被拦」
+      adblock_on && { adwl_rule_lines; echo "  - GEOSITE,category-ads-all,REJECT"; }
+      if lan_direct_on; then lan_rule_lines; fi
+      echo "  - MATCH,节点选择"
+    else
+      echo "proxy-groups: []"
+      echo "rules:"
+      adblock_on && { adwl_rule_lines; echo "  - GEOSITE,category-ads-all,REJECT"; }
+      echo "  - MATCH,DIRECT"
+    fi
+  } > "$tpl" || return 1
+  mv -f "$tpl" "$STATE_DIR/config.yaml"
+}
+
+# --- 自定义 yaml 配置 ---------------------------------------------------------
+compose_cfg() { # compose_cfg <源 yaml> <目标>：原文照用；本地接入项（端口/监听/allow-lan/面板/tun）一律由页面设置说了算
+  local src="$1" dst="$2" body="$2.body"
+  {
+    echo "# fnclash · 完整配置：正文取自「当前源」那一份 yaml（原文不改写，接入项按页面设置）"
+    echo "# 本地接入项（端口 / 监听地址 / allow-lan / 面板 / TUN）按应用设置重写，下面的值才是实际生效值"
+    cat "$src"
+  } > "$body" || return 1
+  # 顶层「本地接入项」整段剥掉（连缩进子项、块内空行与注释）：
+  #   端口与监听 —— 机场模板常写死 127.0.0.1:9090 / port 7890 / socks-port，会盖掉页面设置；
+  #   allow-lan / bind-address —— 决定局域网设备能不能连；secret / external-ui —— 决定面板能不能直接进。
+  # 剥完再按应用设置写一份权威值，保证「导入即生效」，而 custom.yaml 原文一字不动。
+  awk 'BEGIN{s=0}
+       {
+         if (s==1) { if ($0 ~ /^[ \t]/ || $0 ~ /^$/ || $0 ~ /^#/) next; s=0 }
+         if ($0 ~ /^(tun|external-controller|external-ui|external-ui-url|secret|port|socks-port|redir-port|tproxy-port|mixed-port|allow-lan|bind-address|dns|hosts|log-level|ipv6)[ \t]*:/) { s=1; next }
+         print
+       }' "$body" > "$body.cut" || return 1
+  # 兜底规则必须落在 rules: 段首（机场配置末尾多是 MATCH,PROXY，插在后面等于没写）：
+  #   广告/追踪域名直接拒（与「按订阅生成」同一口径），内网与飞牛远程访问域名强制直连
+  if lan_direct_on || adblock_on; then
+    # 子项缩进跟随原文：机场配置常用一个空格，写死两个空格会让整份 yaml 解析失败
+    lan_indent=$(awk '/^rules[ \t]*:/{f=1;next} f && /^[ \t]+- /{match($0, /^[ \t]+/); print substr($0,1,RLENGTH); exit}' "$body.cut")
+    case "$lan_indent" in ''|*[![:space:]]*) lan_indent="  " ;; esac
+    { adblock_on && { adwl_rule_lines; echo "  - GEOSITE,category-ads-all,REJECT"; }; lan_direct_on && lan_rule_lines; } | sed -e 's/^  //' > "$body.lan" || return 1
+    awk -v LANF="$body.lan" -v IND="$lan_indent" '
+      BEGIN{ins=0}
+      function emit(  l) { while ((getline l < LANF) > 0) print IND l; close(LANF) }
+      {
+        if (ins==0 && $0 ~ /^rules[ \t]*:/) {
+          if ($0 ~ /^rules[ \t]*:[ \t]*\[[ \t]*\][ \t]*$/) print "rules:"; else print
+          emit(); ins=1; next
+        }
+        print
+      }
+      END{ if (ins==0) { print "rules:"; emit() } }' "$body.cut" > "$body.cut2" || return 1
+  else
+    cp -f "$body.cut" "$body.cut2" || return 1
+  fi
+  {
+    cat "$body.cut2"
+    echo "log-level: warning"
+    # 远程访问（飞牛 P2P 打洞）依赖主机 IPv6 出网，双栈监听必须保留；
+    # 发给客户端解析的 AAAA 由 dns.ipv6 单独控制（保持 false）
+    echo "ipv6: true"
+    echo "mixed-port: ${FC_MIXED_PORT}"
+    echo "allow-lan: $([ "$FC_ALLOW_LAN" = "on" ] && echo true || echo false)"
+    echo "bind-address: \"*\""
+    echo "external-controller: ${FC_API_BIND}:${FC_API_PORT}"
+    echo "secret: $(yaml_str "$FC_SECRET")"
+    echo "external-ui: ui"
+    emit_dns_block
+    if [ "$FC_TUN" = "on" ]; then
+      echo "tun:"
+      echo "  enable: true"
+      echo "  stack: system"
+      echo "  dns-hijack:"
+      echo "    - any:53"
+      echo "  auto-route: true"
+      echo "  auto-redirect: false"
+      echo "  auto-detect-interface: true"
+    fi
+  } > "$dst" || return 1
+  rm -f "$body" "$body.cut" "$body.cut2" "$body.lan"
+  return 0
+}
+
+cfg_note() { # 记录一次配置变更的结果，页面「上次导入」一行显示
+  mkdir -p "$STATE_DIR" 2>/dev/null
+  {
+    printf 'MODE\t%s\n' "$1"
+    printf 'NOTE\t%s\n' "$2"
+    printf 'AT\t%s\n' "$(date '+%F %T')"
+  } > "$STATE_DIR/cfg.state.tmp" && mv -f "$STATE_DIR/cfg.state.tmp" "$STATE_DIR/cfg.state"
+}
+
+cfg_test_file() { # 用内核自带的 -t 校验；内核不支持 -t 时跳过校验而不是一律拒绝
+  local f="$1" out rc
+  # -d 必须指向 STATE_DIR：GEOIP/GEOADATA 规则要在这里找 country.mmdb，否则内核会去 GitHub 下载 geo 数据
+  if command -v timeout >/dev/null 2>&1; then
+    out=$(timeout 25 "$CORE" -t -d "$STATE_DIR" -f "$f" 2>&1); rc=$?
+  else
+    out=$("$CORE" -t -d "$STATE_DIR" -f "$f" 2>&1); rc=$?
+  fi
+  [ "$rc" = "0" ] && return 0
+  case "$out" in
+    *"flag provided but not defined"*|*"unknown flag"*|*"Usage of"*|*"flag needs"*) return 0 ;;
+  esac
+  printf '%s\n' "$out" | grep -v '^$' | tail -3 | sed 's/^/[t] /' >&2
+  return 1
+}
+
+cfg_apply_yaml() { # cfg_apply_yaml <yaml 文件>：补接入行 → 内核校验 → 生效
+  local src="$1" cand="$STATE_DIR/cfg.candidate" size
+  if [ ! -f "$src" ]; then err "配置文件不存在: $src"; cfg_note "$FC_CFG_MODE" "导入失败：文件不存在"; return 1; fi
+  size=$(wc -c < "$src" 2>/dev/null)
+  case "$size" in ''|*[!0-9]*) size=0 ;; esac
+  if [ "$size" -lt 16 ]; then
+    err "内容太短（$size 字节），不是有效 yaml"
+    cfg_note "$FC_CFG_MODE" "导入失败：内容太短"
+    return 1
+  fi
+  if [ "$size" -gt 1048576 ]; then
+    err "超过 1 MB，请精简后再导入"
+    cfg_note "$FC_CFG_MODE" "导入失败：超过 1 MB"
+    return 1
+  fi
+
+  mkdir -p "$STATE_DIR"
+  compose_cfg "$src" "$cand" || { err "拼装配置失败"; cfg_note "$FC_CFG_MODE" "导入失败：拼装失败"; return 1; }
+  if ! tmsg=$(cfg_test_file "$cand" 2>&1); then
+    rm -f "$cand"
+    err "内核校验不通过，未生效（原配置保持不变）"
+    # 把内核报的具体错误带进页面提示：优先取 level=error 那条的 msg，取不到再退到最后一行
+    tline=$(printf '%s\n' "$tmsg" | grep -E 'level=error' | tail -1)
+    [ -n "$tline" ] || tline=$(printf '%s\n' "$tmsg" | grep -v '^$' | tail -1)
+    tmsg=$(printf '%s' "$tline" | sed -e 's/^\[t\] //' -e 's/.*msg="//' -e 's/"$//' -e 's/[[:space:]]\+/ /g' | cut -c1-90)
+    cfg_note "$FC_CFG_MODE" "导入失败：内核校验不通过${tmsg:+（$tmsg）}"
+    return 1
+  fi
+
+  cp -f "$src" "$STATE_DIR/custom.yaml.tmp" && mv -f "$STATE_DIR/custom.yaml.tmp" "$STATE_DIR/custom.yaml" \
+    || { rm -f "$cand"; err "写入 custom.yaml 失败"; return 1; }
+  chmod 600 "$STATE_DIR/custom.yaml" 2>/dev/null
+  rm -f "$cand"
+  conf_set FC_CFG_MODE yaml; FC_CFG_MODE=yaml
+  write_config || { err "生成 config.yaml 失败"; return 1; }
+  cfg_note yaml "已导入自定义 yaml（${size} 字节）"
+  say "自定义配置已生效（原文 $STATE_DIR/custom.yaml）"
+  if systemctl restart "$SVC" >/dev/null 2>&1; then
+    sleep 1
+    if ! systemctl is-active --quiet "$SVC"; then
+      err "服务未能启动，已回退到按订阅生成"
+      conf_set FC_CFG_MODE auto; FC_CFG_MODE=auto
+      write_config
+      systemctl start "$SVC" >/dev/null 2>&1
+      cfg_note auto "导入的配置起不来，已回退到按订阅生成"
+      snapshot
+      return 1
+    fi
+  fi
+  snapshot
+  return 0
+}
+
+cfg_clear() { # 回到按订阅自动生成（custom.yaml 保留，方便再次导入）
+  conf_set FC_CFG_MODE auto; FC_CFG_MODE=auto
+  write_config || { err "重新生成 config.yaml 失败"; return 1; }
+  cfg_note auto "已恢复按订阅生成"
+  systemctl restart "$SVC" >/dev/null 2>&1
+  snapshot
+  say "已恢复按订阅生成（自定义 yaml 仍保留在 $STATE_DIR/custom.yaml）"
+  return 0
+}
+
+write_env_file() { # 给 systemd 单元用的最小环境
+  mkdir -p /etc/fnclash
+  cat > /etc/fnclash/fnclash.env <<EOF
+FC_STATE_DIR=${STATE_DIR}
+FC_CORE=${CORE}
+EOF
+}
+
+# --- 停止兜底：服务停掉后端口不消失，改成直连出口 ------------------------------
+# 背景: 局域网设备把代理指向 NAS 的 7890，服务一停端口就没了，设备侧表现为整网断流。
+# 做法: 停服务时用同一个内核在 7890 起一个「direct 模式」的最小实例 —— 不接管、不分流、
+#       不做任何代理，只是把每个连接按本机默认路由（路由器）直接发出去，等于把流量交回网关；
+#       服务重新启动时先撤掉兜底再起主实例（两个单元互斥，同一时刻只占一个端口）。
+fallback_write_cfg() { # 兜底实例的最小配置
+  local dir="$STATE_DIR/fallback"
+  mkdir -p "$dir" || return 1
+  {
+    echo "# fnclash · 停止服务时的兜底直连（每次停服务自动生成，服务启动即撤下）"
+    echo "# 只做直连转发: 不接管流量、不按规则分流、不走任何代理节点，连接按本机默认路由出去"
+    echo "mixed-port: ${FC_MIXED_PORT}"
+    echo "allow-lan: $([ "$FC_ALLOW_LAN" = "on" ] && echo true || echo false)"
+    echo "bind-address: \"*\""
+    echo "mode: direct"
+    echo "log-level: warning"
+    echo "ipv6: true"
+    echo "dns:"
+    echo "  enable: true"
+    if dns_lan_on; then
+      # 主服务停了，局域网设备仍然要能解析；这里只做直连解析，不再拦广告
+      echo "  listen: 0.0.0.0:${DNS_PORT}"
+    fi
+    echo "  ipv6: false"
+    echo "  enhanced-mode: normal"
+    echo "  nameserver:"
+    echo "    - 223.5.5.5"
+    echo "    - 119.29.29.29"
+    echo "  proxy-server-nameserver:"
+    echo "    - 223.5.5.5"
+    echo "    - 119.29.29.29"
+  } > "$dir/config.yaml" || return 1
+  chmod 644 "$dir/config.yaml" 2>/dev/null
+  return 0
+}
+
+wait_core_ready() { # 等内核把 API 端口挂上（最多约 6 秒），避免把启动中间态写进快照
+  local k=0
+  while [ "$k" -lt 60 ]; do
+    ss -ltn 2>/dev/null | grep -q ":${FC_API_PORT} " && return 0
+    sleep 0.1 2>/dev/null || sleep 1
+    k=$((k + 1))
+  done
+  return 1
+}
+
+settle_dns() { # 开了局域网 DNS 时，动作后等 53 真的绑上（最多约 3 秒）
+  dns_lan_on || return 0
+  systemctl is-active --quiet "$SVC" 2>/dev/null || return 0
+  local k=0
+  while [ "$k" -lt 30 ]; do
+    ss -lun 2>/dev/null | grep -q ":${DNS_PORT} " && return 0
+    sleep 0.1 2>/dev/null || sleep 1
+    k=$((k + 1))
+  done
+  return 0
+}
+
+fallback_state() { # 给页面显示的一句话状态
+  if [ "$FC_FALLBACK" != "on" ]; then printf '关闭（停服务即关端口）'; return 0; fi
+  if systemctl is-active --quiet "$FALLBACK_SVC" 2>/dev/null; then
+    printf '开启（正在接管本机代理端口，直连出网）'
+  else
+    printf '开启（服务停止后接管代理端口）'
+  fi
+}
+
+fallback_on() { # 停服务后把代理端口交给直连兜底
+  [ "$FC_FALLBACK" = "on" ] || return 0
+  [ -f "/etc/systemd/system/$FALLBACK_SVC" ] || { err "兜底单元未安装（$FALLBACK_SVC），跳过"; return 1; }
+  [ -x "$CORE" ] || { err "内核缺失，无法起兜底"; return 1; }
+  fallback_write_cfg || { err "兜底配置生成失败"; return 1; }
+  systemctl start "$FALLBACK_SVC" >/dev/null 2>&1
+  local i=0
+  while [ "$i" -lt 5 ]; do
+    systemctl is-active --quiet "$FALLBACK_SVC" 2>/dev/null && {
+      say "代理端口 ${FC_MIXED_PORT} 已交给直连兜底（走路由器出网，不再走节点）"
+      return 0
+    }
+    sleep 1; i=$((i+1))
+  done
+  err "兜底未能启动，设备侧会断流: journalctl -u $FALLBACK_SVC -n 20 --no-pager"
+  return 1
+}
+
+fallback_off() { systemctl stop "$FALLBACK_SVC" >/dev/null 2>&1; }
+
+do_start() {
+  fallback_off
+  # 内核只认 $STATE_DIR/sub.yaml：这份丢了（手动清理过、或交接时只带了 subs/）就从当前源补一份，
+  # 否则生成配置里的 provider 指向一个不存在的文件，内核起不来
+  local act_slot="${FC_SUB_ACTIVE:-0}"
+  if slot_ok "$act_slot" && [ ! -s "$STATE_DIR/sub.yaml" ] && [ -s "$(slot_file "$act_slot")" ]; then
+    mkdir -p "$STATE_DIR" 2>/dev/null
+    if cp -f "$(slot_file "$act_slot")" "$STATE_DIR/sub.yaml" 2>/dev/null; then
+      chmod 600 "$STATE_DIR/sub.yaml" 2>/dev/null
+      write_config >/dev/null 2>&1
+    fi
+  fi
+  # 纯在线包可能还没内核：启动前按本机架构补一次，补不到就明确报错
+  local have
+  if ! "$CORE" -v >/dev/null 2>&1; then
+    # all 包内按架构带了内核：先就地挑一份，再考虑联网
+    core_bundled_pick >/dev/null 2>&1
+  fi
+  if ! "$CORE" -v >/dev/null 2>&1; then
+    say "内核未就绪，按本机架构在线获取"
+    if ! core_update latest || ! "$CORE" -v >/dev/null 2>&1; then
+      err "内核获取失败：检查网络后重试，或 fnclash core install <本地内核.gz>"
+      snapshot
+      return 1
+    fi
+    have=$("$CORE" -v 2>/dev/null | head -1)
+    [ -n "$have" ] && core_note DONE "首次在线获取 $(printf '%s' "$have" | awk '{print $3}')"
+  fi
+  systemctl start "$SVC" >/dev/null 2>&1
+  sleep 1
+  snapshot
+  if systemctl is-active --quiet "$SVC" 2>/dev/null; then
+    say "服务已启动: 代理 ${FC_MIXED_PORT} / 面板 ${FC_API_PORT}"
+    return 0
+  fi
+  err "服务未能启动: journalctl -u $SVC -n 50 --no-pager"
+  return 1
+}
+
+do_stop() {
+  sel_bak   # 停之前先抄下当前选点，下次启动/重装可以放回去
+  slot_ok "${FC_SUB_ACTIVE:-0}" && sel_bak "$(slot_sel "${FC_SUB_ACTIVE:-0}")"   # 每源各存一份，切回来时各恢复各的
+  systemctl stop "$SVC" >/dev/null 2>&1
+  fallback_on
+  snapshot
+  return 0
+}
+
+do_restart() {
+  fallback_off
+  systemctl restart "$SVC" >/dev/null 2>&1
+  sleep 1
+  if systemctl is-active --quiet "$SVC" 2>/dev/null; then
+    wait_core_ready   # 端口还没起来就 snapshot，页面会读到「未运行/未生效」这种中间态
+    settle_dns
+    snapshot
+    say "服务已重启: 代理 ${FC_MIXED_PORT} / 面板 ${FC_API_PORT}"
+    return 0
+  fi
+  # 重启后内核没起来：留痕，别像以前那样一声不吭当成功
+  note_event RESTARTFAIL "重启后内核未在运行（代理 ${FC_MIXED_PORT} 无监听）"
+  snapshot
+  err "服务未能重启: journalctl -u $SVC -n 50 --no-pager"
+  return 1
+}
+
+note_event() { # note_event <标签> <说明>：自愈与重启异常留痕，只留最近 200 条
+  mkdir -p "$STATE_DIR" 2>/dev/null
+  printf '%s\t%s\t%s\n' "$(date '+%F %T')" "$1" "${2:-}" >> "$STATE_DIR/events.log" 2>/dev/null
+  if [ -f "$STATE_DIR/events.log" ]; then
+    tail -n 200 "$STATE_DIR/events.log" > "$STATE_DIR/events.log.tmp" 2>/dev/null &&
+      mv -f "$STATE_DIR/events.log.tmp" "$STATE_DIR/events.log" 2>/dev/null
+  fi
+  return 0
+}
+
+# --- 看门狗 -------------------------------------------------------------------
+# 设计: 半死的节点（TCP 连得上、数据不回）不会让内核报错，日志也看不出来；
+#       这里每 30s 从本机代理端口真出一小段流量，连续两次拿不到 204 就重启内核。
+#       本应用没在运行时一律不动手，停服务期间保持沉默，不跟人工操作抢方向盘。
+do_watchdog() {
+  local f="$STATE_DIR/watchdog.fail" code n now last
+  sub_auto_check   # 订阅到期就在巡检里顺手刷一次（不依赖内核自己联网）
+  systemctl is-active --quiet "$SVC" 2>/dev/null || { rm -f "$f"; return 0; }
+  code=$(curl -s -o /dev/null -m 8 -w '%{http_code}' -x "http://127.0.0.1:${FC_MIXED_PORT}" \
+              https://www.gstatic.com/generate_204 2>/dev/null)
+  case "$code" in
+    204|200) rm -f "$f"; return 0 ;;
+  esac
+  n=$(cat "$f" 2>/dev/null || printf '0')
+  case "$n" in ''|*[!0-9]*) n=0 ;; esac
+  n=$((n + 1))
+  printf '%s\n' "$n" > "$f"
+  say "探活未通过（${code:-无响应}），连续 ${n} 次"
+  [ "$n" -ge 2 ] || return 0
+  rm -f "$f"
+  # 10 分钟内已经自愈过一次：这次只记不重启，避免节点长期不通时反复重启
+  now=$(date +%s)
+  last=$(cat "$STATE_DIR/watchdog.lastheal" 2>/dev/null || printf '0')
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  if [ $((now - last)) -lt 600 ]; then
+    say "10 分钟内已自愈过一次，本次只记录不重启"
+    note_event AUTOHEAL-SKIP "连续两次探活失败，但 10 分钟内已自愈过，暂不重启"
+    return 0
+  fi
+  printf '%s\n' "$now" > "$STATE_DIR/watchdog.lastheal"
+  say "连续两次探活失败，重启内核"
+  note_event AUTOHEAL "代理端口 ${FC_MIXED_PORT} 连续两次探活失败（最近 ${code:-无响应}），已自动重启内核"
+  fallback_off
+  systemctl restart "$SVC" >/dev/null 2>&1
+  sleep 2
+  snapshot
+  if systemctl is-active --quiet "$SVC" 2>/dev/null; then
+    say "已自动恢复运行"
+  else
+    note_event RESTARTFAIL "看门狗重启后内核仍未运行"
+    err "看门狗重启后内核仍未运行: journalctl -u $SVC -n 50 --no-pager"
+  fi
+  return 0
+}
+# --- 落位/安装 ---------------------------------------------------------------
+do_install() {
+  local src="${TRIM_APPDEST:-$APP_DIR}"
+  [ -d "$src" ] || { err "找不到安装载荷目录: $src"; return 1; }
+
+  mkdir -p "$APP_DIR" "$STATE_DIR" /etc/fnclash || return 1
+  cp -a "$src"/. "$APP_DIR"/ || return 1
+  chmod +x "$APP_DIR/bin/fnclash" 2>/dev/null
+  chmod +x "$APP_DIR/ui/index.cgi" 2>/dev/null
+  conf_sanitize   # 旧版页面模板替换把 & 写成了占位符，落在订阅地址里：升级时清掉
+  chmod +x "$APP_DIR/core/mihomo" 2>/dev/null
+  chmod +x "$APP_DIR/core/mihomo-arm64" "$APP_DIR/core/mihomo-amd64" 2>/dev/null
+
+  # 内核要能在本机跑：内置包直接用包内核；纯在线包（platform=all）包内不带内核，
+  # 首次安装按本机架构从 GitHub / 镜像取一份。取不到不算安装失败——应用照装，
+  # 页面里点「检查并更新内核」或 fnclash core install <文件> 再补。
+  local want have core_ok=0
+  want=$(arch_name)
+  case "$want" in
+    arm64|amd64) ;;
+    *) err "不支持的主机架构: $(uname -m)"; return 1 ;;
+  esac
+  have=$("$CORE" -v 2>/dev/null | head -1)
+  if [ -z "$have" ]; then
+    # 双架构 all 包在 core/ 下按架构各带一份：先挑本机这份，别为一个本地已有的文件去联网
+    core_bundled_pick >/dev/null 2>&1
+    have=$("$CORE" -v 2>/dev/null | head -1)
+  fi
+  if [ -n "$have" ]; then
+    core_ok=1
+    say "内核: $have"
+  else
+    say "内核: 包内未内置，按 $(uname -m) 在线获取"
+    if core_update latest; then
+      have=$("$CORE" -v 2>/dev/null | head -1)
+      if [ -n "$have" ]; then
+        core_ok=1
+        say "内核: $have（首次安装在线获取）"
+        core_note DONE "首次在线获取 $(printf '%s' "$have" | awk '{print $3}')"
+      fi
+    fi
+  fi
+
+  # 配置文件只在首次生成，升级不覆盖用户设置。
+  # 应用中心的「升级」实际是卸载+安装，/etc/fnclash 会被删掉，所以这里优先用 settings.bak 恢复：
+  # 订阅地址、面板密钥、端口、各开关都是用户已经调好的东西，不该让人重贴一遍。
+  if [ ! -f "$CONF" ]; then
+    mkdir -p /etc/fnclash
+    if [ -r "$SETBAK" ]; then
+      cp -f "$SETBAK" "$CONF" && chmod 600 "$CONF"
+      say "设置: 已按上次的备份恢复（订阅地址、密钥、端口）"
+    else
+      local _s
+      _s=$(gen_secret)
+      sed "s|^FC_SECRET=.*|FC_SECRET=${_s}|" "$APP_DIR/etc/fnclash.conf" > "$CONF"
+      chmod 600 "$CONF"
+    fi
+  fi
+  # 回读一次：刚写进 conf 的密钥与订阅地址要立刻对本进程可见，
+  # 否则紧接着的 write_config 会把 secret 写成空串（面板变成免密）
+  conf_read
+  if [ -z "$FC_SECRET" ]; then
+    FC_SECRET=$(gen_secret)
+    conf_set FC_SECRET "$FC_SECRET"
+  fi
+  conf_bak
+  # 订阅源槽：旧版的单订阅地址迁进 1 号槽；内核只读 sub.yaml，
+  # 生效槽有缓存而 sub.yaml 丢了（比如上次卸载只留了 subs/）就补一份，装完即有节点
+  subs_migrate
+  mkdir -p "$SUBS_DIR" 2>/dev/null && chmod 700 "$SUBS_DIR" 2>/dev/null
+  # 旧的「导入配置文件」独立模式（custom.yaml）已并入订阅源槽：迁到空槽并设为当前源
+  subs_migrate_cfgmode
+  subs_strip_cr   # 存量 yaml 若是 CRLF，按行匹配的统计与规则插入会失效：统一成 LF
+  local act_slot="${FC_SUB_ACTIVE:-0}"
+  if slot_ok "$act_slot" && [ ! -s "$STATE_DIR/sub.yaml" ] && [ -s "$(slot_file "$act_slot")" ]; then
+    cp -f "$(slot_file "$act_slot")" "$STATE_DIR/sub.yaml" 2>/dev/null
+    chmod 600 "$STATE_DIR/sub.yaml" 2>/dev/null
+  fi
+
+  # 面板静态文件
+  rm -rf "$STATE_DIR/ui"
+  mkdir -p "$STATE_DIR/ui"
+  if [ -d "$APP_DIR/panel" ]; then
+    cp -a "$APP_DIR/panel"/. "$STATE_DIR/ui"/ || return 1
+  fi
+  panel_cfg   # 面板 config.js 写入当前局域网地址，面板打开时后端地址已经填好
+
+  # 地理库：内核用 -d $STATE_DIR 找 country.mmdb，GEOIP 规则才不会去 GitHub 下 geo 数据；
+  # 只在缺失时放一次，升级不覆盖用户自己更新的版本
+  if [ -f "$APP_DIR/geo/country.mmdb" ] && [ ! -f "$STATE_DIR/country.mmdb" ]; then
+    cp -f "$APP_DIR/geo/country.mmdb" "$STATE_DIR/country.mmdb" && say "地理库: $STATE_DIR/country.mmdb"
+  fi
+  # 域名库：GEOSITE 规则与「广告拦截」都读这里的 geosite.dat，随包带一份，离线也能用
+  if [ -f "$APP_DIR/geo/geosite.dat" ] && [ ! -f "$STATE_DIR/geosite.dat" ]; then
+    cp -f "$APP_DIR/geo/geosite.dat" "$STATE_DIR/geosite.dat" && say "域名库: $STATE_DIR/geosite.dat"
+  fi
+
+  # 动作队列：CGI 以 Web 服务用户身份写请求文件，这里放宽到 0777，队列只承载白名单动词
+  mkdir -p "$STATE_DIR/action/q" "$STATE_DIR/action/done"
+  chmod 0777 "$STATE_DIR/action" "$STATE_DIR/action/q" "$STATE_DIR/action/done" 2>/dev/null
+
+  touch "$STATE_DIR/enabled"
+  write_config || { err "生成内核配置失败"; return 1; }
+  write_env_file
+
+  # 单元随包就位（升级也走这里，保证新增的兜底与看门狗单元不会漏装）
+  for u in fnclash.service fnclash-action.service fnclash-action.path fnclash-fallback.service fnclash-watchdog.service fnclash-watchdog.timer; do
+    [ -f "$APP_DIR/systemd/$u" ] && cp -f "$APP_DIR/systemd/$u" /etc/systemd/system/ 2>/dev/null
+  done
+  systemctl stop "$FALLBACK_SVC" >/dev/null 2>&1
+
+  systemctl daemon-reload 2>/dev/null
+  systemctl enable "$SVC" >/dev/null 2>&1
+  systemctl enable --now "$ACT_PATH" >/dev/null 2>&1
+  systemctl enable --now "$WATCH_TIMER" >/dev/null 2>&1
+  if [ "$core_ok" != "1" ]; then
+    # 无网或被墙时也把应用装好：页面照常打开，内核缺位稍后补
+    systemctl disable --now "$SVC" >/dev/null 2>&1
+    core_note FAIL "首次安装未取到内核（网络不通或被墙）：点「检查并更新内核」或 fnclash core install <文件> 补装"
+    snapshot
+    say "安装完成，但内核未就绪：打开应用页面点「检查并更新内核」，或 fnclash core install <本地内核.gz>"
+    return 0
+  fi
+
+  systemctl restart "$SVC" 2>/dev/null
+  sleep 1
+  snapshot
+  if systemctl is-active --quiet "$SVC"; then
+    say "服务已启动: 代理 ${FC_MIXED_PORT} / 面板 ${FC_API_PORT}"
+  else
+    err "服务未能启动，查看: journalctl -u $SVC -n 50 --no-pager"
+    return 1
+  fi
+
+  # 安装收尾先写一次状态快照：页面首次打开就该看到真实端口/开关，而不是默认值
+  snapshot
+  sel_restore   # 上次手挑的节点放回去，面板点开就是原来那个节点
+  snapshot
+  # 首装自检：能连通 GitHub 且有新版就换成在线版本，否则继续用包内内核；
+  # 后台执行，安装结果不受网络影响
+  core_bootstrap_bg
+  return 0
+}
+
+do_uninstall() {
+  # 顺序: 停 path（不再触发队列）→ 停 drain → 停内核 → 撤单元
+  systemctl disable --now "$ACT_PATH" >/dev/null 2>&1
+  systemctl stop "$ACT_SVC" >/dev/null 2>&1
+  systemctl disable --now "$WATCH_TIMER" >/dev/null 2>&1
+  systemctl stop "$WATCH_SVC" >/dev/null 2>&1
+  systemctl disable --now "$FALLBACK_SVC" >/dev/null 2>&1
+  systemctl stop "$FALLBACK_SVC" >/dev/null 2>&1
+  sel_bak   # 卸之前再抄一次选点
+  slot_ok "${FC_SUB_ACTIVE:-0}" && sel_bak "$(slot_sel "${FC_SUB_ACTIVE:-0}")"
+  systemctl disable --now "$SVC" >/dev/null 2>&1
+  rm -f /etc/systemd/system/fnclash.service /etc/systemd/system/fnclash-action.service /etc/systemd/system/fnclash-action.path /etc/systemd/system/fnclash-fallback.service /etc/systemd/system/fnclash-watchdog.service /etc/systemd/system/fnclash-watchdog.timer
+  systemctl daemon-reload 2>/dev/null
+  systemctl reset-failed fnclash.service fnclash-action.service fnclash-action.path fnclash-fallback.service fnclash-watchdog.service fnclash-watchdog.timer >/dev/null 2>&1
+  rm -rf "$APP_DIR"
+  # 队列里没处理完的请求一并清掉，避免重装后被执行
+  rm -f "$STATE_DIR"/action/q/*.req "$STATE_DIR"/action/done/* 2>/dev/null
+  # 派生状态（配置文件、状态快照、面板副本、运行标记）重装都会重新生成，卸载即清，
+  # 只留用户数据: sub.yaml（订阅）、custom.yaml（自定义配置）
+  rm -rf "$STATE_DIR/ui" "$STATE_DIR/fallback" 2>/dev/null
+  rm -f "$STATE_DIR"/config.yaml "$STATE_DIR"/config.yaml.tmp "$STATE_DIR"/ui.tsv "$STATE_DIR"/ui.tsv.tmp \
+        "$STATE_DIR"/enabled "$STATE_DIR"/core.bootstrap "$STATE_DIR"/core.update "$STATE_DIR"/cfg.state \
+        "$STATE_DIR"/core.tmp "$STATE_DIR"/core.local "$STATE_DIR"/core.bootstrap.log \
+        "$STATE_DIR"/watchdog.fail "$STATE_DIR"/watchdog.lastheal 2>/dev/null
+  # /etc/fnclash 是本应用自己的配置（端口、密钥、镜像），属程序侧文件，卸载即删；
+  # /var/lib/fnclash 是用户数据（订阅、自定义 yaml、面板副本），默认保留，--purge 才清
+  conf_bak   # 删之前再存一次：订阅地址有有效期，丢了要回机场重新取
+  rm -rf /etc/fnclash
+  if [ "${1:-}" = "--purge" ]; then
+    rm -rf "$STATE_DIR"
+    say "已彻底清除：程序、配置、订阅与自定义配置均已删除"
+  else
+    say "已卸载：程序与配置已删除，保留 $STATE_DIR（订阅与自定义 yaml）；彻底清除: fnclash uninstall --purge"
+  fi
+  return 0
+}
+
+lan_ip() { # 局域网 IPv4：认主路由默认出口那块物理网卡，绝不要 TUN 设备的地址
+  # 教训：TUN 开启时 mihomo 会在 table 2022 里把默认路由指进 Meta 设备，
+  #       ip route get 1.1.1.1 的 src 就变成 198.18.0.1（fake-ip 网关），
+  #       这个地址一旦被当作本机地址写进面板，面板就永远后端不可达。
+  local dev ip4=""
+  dev=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  case "$dev" in ''|Meta|meta|tun*|utun*|wg*) dev="" ;; esac
+  if [ -n "$dev" ]; then
+    ip4=$(ip -4 -o addr show dev "$dev" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+  fi
+  if [ -z "$ip4" ]; then
+    ip4=$(ip -4 -o addr show scope global 2>/dev/null \
+          | awk '$2 !~ /^(Meta|meta|tun|utun|wg)/ {print $4}' \
+          | cut -d/ -f1 | grep -Ev '^(198\.1[89]\.|127\.|169\.254\.|0\.0\.0\.0)' | head -1)
+  fi
+  printf '%s' "$ip4"
+}
+global_v6() { # 第一个全局 IPv6（去掉前缀长度）；没有就返回空
+  ip -6 addr show scope global 2>/dev/null | awk '/inet6 /{print $2}' | cut -d/ -f1 | grep -v '^fe80' | head -1
+}
+
+panel_cfg() { # 面板默认后端：config.js 里写地址 + 预置「后端地址/密钥」，并给入口 HTML 加版本参数绕开缓存
+  local d="$STATE_DIR/ui" ip4 base tag
+  [ -d "$d" ] || return 0
+  ip4=$(lan_ip)
+  [ -n "$ip4" ] || return 0
+  # 兜底：万一又取到 TUN 的 fake-ip 网关（198.18/198.19）或回环地址，宁可不写 config.js，
+  # 也不要让面板永久指着一个不存在的后端
+  case "$ip4" in
+    198.1[89].*|127.*|169.254.*|0.0.0.0) return 0 ;;
+  esac
+  base="http://${ip4}:${FC_API_PORT}"
+  tag=""
+  # 设计: 面板(metacubexd) 只认 localStorage 里存过的后端(url+secret)，config.js 只能预填地址，
+  #       所以这里把「后端地址 + 密钥」直接预置成一条 endpoint 并设为当前，打开面板即已登录。
+  #       密钥轮换后同一条 endpoint 会被就地更新，不会卡在 401。
+  cat > "$d/config.js.tmp" 2>/dev/null <<EOF || return 0
+window.__METACUBEXD_CONFIG__ = {
+  defaultBackendURL: '${base}',
+  githubToken: '',
+};
+(function () {
+  try {
+    var base = '${base}', sec = '${FC_SECRET}', id = 'fnclash', label = 'fnclash';
+    var list = [];
+    try { list = JSON.parse(localStorage.getItem('endpointList') || '[]'); } catch (e) { list = []; }
+    if (!Array.isArray(list)) list = [];
+    var hit = null, i;
+    for (i = 0; i < list.length; i++) {
+      if (list[i] && (list[i].id === id || list[i].url === base)) { hit = list[i]; break; }
+    }
+    if (hit) { hit.id = id; hit.url = base; hit.secret = sec; hit.label = label; }
+    else { list.push({ id: id, url: base, secret: sec, label: label }); }
+    localStorage.setItem('endpointList', JSON.stringify(list));
+    localStorage.setItem('selectedEndpoint', id);  // 面板对字符串用原样存，不走 JSON，加了引号就匹配不上 id
+  } catch (e) {}
+})();
+EOF
+  [ -s "$d/config.js.tmp" ] || return 0
+  mv -f "$d/config.js.tmp" "$d/config.js" 2>/dev/null
+  # 入口 HTML 的 config.js 引用加 ?v=<内容摘要>：mihomo 静态服务只给 Last-Modified、没有
+  # Cache-Control，浏览器容易长期抱着旧文件。按 config.js 自身内容取摘要，密钥换了、版本
+  # 换了都会变；摘要只在地址里，不暴露密钥
+  tag=$(md5sum "$d/config.js" 2>/dev/null | cut -c1-8)
+  [ -n "$tag" ] || tag=$(printf '%s' "${FC_SECRET:-nosecret}" | cut -c1-8)
+  local f
+  for f in index.html 200.html 404.html; do
+    [ -f "$d/$f" ] || continue
+    sed -i -E "s/src=\"config\.js[^\"]*\"/src=\"config.js?v=${tag}\"/g" "$d/$f" 2>/dev/null
+  done
+  return 0
+}
+
+snapshot() { # 给 CGI 读的状态快照
+  local run=0 ver="" sub="" act="${FC_SUB_ACTIVE:-0}" subnote="" cm=sub
+  # DNS 状态是「内核有没有在 53 上监听」，刚重启/刚重载时端口还差口径几百毫秒：
+  # 不先等就写快照，页面会拿到「未生效」，而且下一次快照要等两分钟，看着就像被关掉了
+  settle_dns
+  systemctl is-active --quiet "$SVC" && run=1
+  [ -x "$CORE" ] && ver=$("$CORE" -v 2>/dev/null | head -1)
+  slot_ok "$act" && [ -n "$(slot_get "$act" URL)" ] && sub=$(slot_label "$act")
+  slot_ok "$act" && subnote=$(slot_state_get "$act" NOTE)
+  {
+    printf 'RUN\t%s\n' "$run"
+    printf 'CORE\t%s\n' "${ver:-未安装（点「检查并更新内核」）}"
+    printf 'MIXED\t%s\n' "$FC_MIXED_PORT"
+    printf 'API\t%s\n' "$FC_API_PORT"
+    printf 'SECRET\t%s\n' "$FC_SECRET"
+    printf 'TUN\t%s\n' "$FC_TUN"
+    printf 'TUNSTATE\t%s\n' "$([ "$FC_TUN" = "on" ] && printf '开启（接管 NAS 本机流量）' || printf '关闭（只给局域网其它设备用代理端口）')"
+    # 布尔项的原始值：页面上的拨动开关按它定左右位置（上面的 TUN 行是给人看的文案）
+    printf 'TUNON\t%s\n' "${FC_TUN:-off}"
+    printf 'FBON\t%s\n' "${FC_FALLBACK:-on}"
+    printf 'LANDON\t%s\n' "${FC_LAN_DIRECT:-on}"
+    printf 'DNSON\t%s\n' "${FC_DNS_LAN:-off}"
+    printf 'ADON\t%s\n' "${FC_ADBLOCK:-on}"
+    printf 'SUB\t%s\n' "$sub"
+    printf 'SUBUPD\t%s\n' "$(stat -c %y "$STATE_DIR/sub.yaml" 2>/dev/null | cut -d. -f1)"
+    printf 'SUBNOTE\t%s\n' "$subnote"
+    printf 'SUBPROTO\t%s\n' "$(sub_proto_note)"
+    printf 'BOOT\t%s\n' "$(awk -F'\t' '$1=="NOTE"{print $2; exit}' "$STATE_DIR/core.bootstrap" 2>/dev/null)"
+    printf 'COREUPD\t%s\n' "$(awk -F'\t' '$1=="NOTE"{n=$2} $1=="AT"{a=$2} END{if(n!="") printf "%s（%s）", n, a}' "$STATE_DIR/core.update" 2>/dev/null)"
+    cm=sub
+    if slot_ok "$act" && slot_full "$act"; then cm=full
+    elif ! slot_ok "$act" || [ -z "$(slot_get "$act" URL)" ]; then cm=none; fi
+    [ "$FC_CFG_MODE" = "yaml" ] && [ -f "$STATE_DIR/custom.yaml" ] && cm=yaml
+    printf 'CFGMODE\t%s\n' "$cm"
+    printf 'CFGNOTE\t%s\n' "$(awk -F'\t' '$1=="NOTE"{print $2; exit}' "$STATE_DIR/cfg.state" 2>/dev/null)"
+    printf 'FALLBACK\t%s\n' "$(fallback_state)"
+    printf 'DNSLAN\t%s\n' "$(dns_state_note)"
+    printf 'ADBLOCK\t%s\n' "$(adblock_state_note)"
+    printf 'LANDIRECT\t%s\n' "$(lan_direct_state)"
+    printf 'LANIP\t%s\n' "$(lan_ip)"
+    # 设备端（手机/电脑）设代理时要填的例外名单：内网、回环、本机 mDNS 名，
+    # 以及飞牛远程访问域名（公网解析成 127.0.0.1，只有留在本机才连得上）
+    printf 'BYPASS\t%s\n' "${FC_BYPASS:-localhost,127.0.0.1,192.168.*,10.*,172.16.*,*.local,*.5ddd.com}"
+    printf 'IPV6\t%s\n' "$(global_v6)"
+    printf 'UPDATED\t%s\n' "$(date '+%F %T')"
+  } > "$STATE_DIR/ui.tsv.tmp" && mv -f "$STATE_DIR/ui.tsv.tmp" "$STATE_DIR/ui.tsv"
+  subs_snapshot   # 订阅源列表是另一张表（多行），单独给页面渲染用
+  panel_cfg   # 本机网段变了，面板默认后端地址跟着改
+}
+
+reload_core() { # 热重载配置，失败退回重启（服务未运行时只落配置，不拉起）
+  if ! systemctl is-active --quiet "$SVC"; then
+    say "服务当前处于停止状态，配置已生成，启动后生效"
+    return 0
+  fi
+  if ! curl -fsS -m 5 -X PUT "http://127.0.0.1:${FC_API_PORT}/configs?force=true" \
+        -H "Authorization: Bearer ${FC_SECRET}" \
+        -H "Content-Type: application/json" \
+        -d "{\"path\":\"${STATE_DIR}/config.yaml\"}" >/dev/null 2>&1; then
+    systemctl restart "$SVC" >/dev/null 2>&1
+  fi
+}
+
+# --- 内核更新（在线 / 镜像 / 离线文件三条通道）--------------------------------
+# 设计: 包内自带内核保证首装即可用，不依赖外网；要换版本时依次尝试
+#       ① 直连 GitHub  ② FC_GH_MIRRORS 里的镜像前缀  ③ 用户自己下载的离线文件。
+core_note() { # core_note <RUNNING|DONE|FAIL> <说明>：内核更新的过程与结果，页面「最近内核更新」一行显示
+  local st="$1" txt="$2"
+  mkdir -p "$STATE_DIR" 2>/dev/null
+  {
+    printf 'STATE\t%s\n' "$st"
+    printf 'NOTE\t%s\n' "$txt"
+    printf 'AT\t%s\n' "$(date '+%F %T')"
+  } > "$STATE_DIR/core.update.tmp" && mv -f "$STATE_DIR/core.update.tmp" "$STATE_DIR/core.update"
+}
+gh_fetch() { # gh_fetch <输出文件> <原始URL> [直连超时秒] [镜像超时秒]
+  local out="$1" orig="$2" base dto="${3:-20}" mto="${4:-20}"
+  say "  直连 $orig"
+  if curl -fL -m "$dto" --retry 1 --connect-timeout 8 -o "$out" "$orig" 2>/dev/null; then return 0; fi
+  rm -f "$out"
+  for base in $FC_GH_MIRRORS; do
+    say "  直连不通，试镜像 $base"
+    if curl -fL -m "$mto" --retry 1 --connect-timeout 8 -o "$out" "${base}${orig}" 2>/dev/null; then return 0; fi
+    rm -f "$out"
+  done
+  return 1
+}
+
+gh_api_tag() { # 查最新 tag；API 也被墙时逐个镜像试
+  local base u out
+  for base in "" $FC_GH_MIRRORS; do
+    u="${base}https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
+    out=$(curl -fsSL -m 8 --connect-timeout 4 -H "User-Agent: fnclash" "$u" 2>/dev/null \
+          | grep -o '"tag_name":[[:space:]]*"[^"]*"' | head -1 | cut -d'"' -f4)
+    [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
+  done
+  return 1
+}
+
+core_bundled_pick() { # 包内按架构自带内核（all 包的 core/mihomo-arm64|amd64）→ 挑本机这份放到 core/mihomo
+  local want here tmp
+  want=$(arch_name)
+  case "$want" in arm64|amd64) ;; *) return 1 ;; esac
+  "$CORE" -v >/dev/null 2>&1 && return 0
+  here="$APP_DIR/core/mihomo-$want"
+  [ -f "$here" ] || return 1
+  mkdir -p "$STATE_DIR" 2>/dev/null
+  tmp="$STATE_DIR/core.pick"
+  cp -f "$here" "$tmp" 2>/dev/null || return 1
+  chmod +x "$tmp" 2>/dev/null
+  if ! "$tmp" -v >/dev/null 2>&1; then
+    rm -f "$tmp" 2>/dev/null
+    err "包内内核 $here 在本机无法执行（架构不符或文件损坏）"
+    return 1
+  fi
+  mkdir -p "$APP_DIR/core" 2>/dev/null
+  mv -f "$tmp" "$CORE" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
+  chmod +x "$CORE" 2>/dev/null
+  say "内核: 使用包内 $("$CORE" -v 2>/dev/null | head -1)"
+  return 0
+}
+core_replace() { # core_replace <候选二进制>：先验能否在本机执行，再原子替换
+  local cand="$1"
+  chmod +x "$cand" 2>/dev/null
+  if ! "$cand" -v >/dev/null 2>&1; then
+    core_note FAIL "新内核无法在本机执行（架构不符或文件损坏），已保留原内核"
+    err "候选内核无法在本机执行（架构不符或文件损坏），放弃替换"
+    return 1
+  fi
+  say "候选内核: $("$cand" -v | head -1)"
+  mkdir -p "$APP_DIR/core"
+  cp -f "$CORE" "$APP_DIR/core/mihomo.bak" 2>/dev/null
+  mv -f "$cand" "$CORE" || return 1
+  chmod +x "$CORE"
+  core_note DONE "已更新到 $(core_tag)"
+  # 用户在页面上按过「停止」时，内核更新/首装自检结束后不得把服务重新拉起
+  if systemctl is-active --quiet "$SVC"; then
+    systemctl restart "$SVC" >/dev/null 2>&1
+    say "内核已替换并重启服务（旧版留存 $APP_DIR/core/mihomo.bak）"
+  else
+    say "内核已替换；服务当前处于停止状态，下次启动生效（旧版留存 $APP_DIR/core/mihomo.bak）"
+  fi
+  snapshot
+  return 0
+}
+
+core_install_file() { # 离线文件升级：支持 .gz 或裸二进制
+  local f="$1" tmp="$STATE_DIR/core.local"
+  [ -f "$f" ] || { err "文件不存在: $f"; return 1; }
+  case "$f" in
+    *.gz) gzip -dc "$f" > "$tmp" 2>/dev/null || { err "gz 解压失败"; rm -f "$tmp"; return 1; } ;;
+    *)    cp -f "$f" "$tmp" || return 1 ;;
+  esac
+  core_replace "$tmp"
+}
+
+core_update() {
+  local want="${1:-latest}" a tag asset orig tmp ok=1
+  a=$(arch_name)
+  case "$a" in arm64|amd64) ;; *) core_note FAIL "不支持自动更新的架构: $a"; err "不支持自动更新的架构: $a"; return 1 ;; esac
+  command -v curl >/dev/null 2>&1 || { core_note FAIL "缺少 curl"; err "缺少 curl"; return 1; }
+  core_note RUNNING "正在查询 GitHub 最新版本（直连→镜像）"
+
+  if [ "$want" = "latest" ]; then
+    tag=$(gh_api_tag) || {
+      core_note FAIL "GitHub 不可达：直连与镜像都没查到最新版本"
+      err "查不到最新版本（API 直连与镜像均不可达）；可直接指定版本: fnclash core update v1.19.36"
+      err "或用离线文件: fnclash core install /path/mihomo-linux-${a}-v1.19.36.gz"
+      return 1
+    }
+  else
+    tag="$want"
+  fi
+  core_note RUNNING "正在下载 ${tag} 的 ${a} 内核"
+  case "$tag" in v*) ;; *) tag="v$tag" ;; esac
+
+  tmp="$STATE_DIR/core.tmp"
+  rm -f "${tmp}.gz"
+  if [ "$a" = "amd64" ]; then
+    for asset in "mihomo-linux-amd64-v1-${tag}.gz" "mihomo-linux-amd64-${tag}.gz"; do
+      orig="https://github.com/MetaCubeX/mihomo/releases/download/${tag}/${asset}"
+      say "拉取 $asset"
+      if gh_fetch "${tmp}.gz" "$orig"; then ok=0; break; fi
+    done
+  else
+    asset="mihomo-linux-arm64-${tag}.gz"
+    orig="https://github.com/MetaCubeX/mihomo/releases/download/${tag}/${asset}"
+    say "拉取 $asset"
+    if gh_fetch "${tmp}.gz" "$orig"; then ok=0; fi
+  fi
+  if [ "$ok" != "0" ]; then
+    core_note FAIL "下载失败：${tag} 的 ${a} 内核直连与镜像都没拿到"
+    err "下载失败：直连与镜像都没拿到 ${tag} 的 ${a} 内核"
+    err "改用离线文件: fnclash core install <本机下载好的 mihomo-*.gz>"
+    rm -f "${tmp}.gz"
+    return 1
+  fi
+  if ! gzip -dc "${tmp}.gz" > "$tmp" 2>/dev/null; then
+    core_note FAIL "下载到的不是 mihomo 的 .gz，解压失败"
+    err "解压失败（下载到的不是 mihomo 的 .gz？）"
+    rm -f "${tmp}.gz" "$tmp"
+    return 1
+  fi
+  rm -f "${tmp}.gz"
+  core_replace "$tmp"
+}
+
+# --- 首装内核自检（内置 → 在线）----------------------------------------------
+# 设计: 包内自带内核，所以首装即使完全没网也能跑起来；
+#       装完立刻在后台查一次 GitHub —— 能连通且有比内置更新的版本就换成在线版本，
+#       任何一步不通（墙/超时/架构不符/文件坏）都退回内置内核，安装本身绝不失败。
+core_tag() { # 内核版本号，如 v1.19.36
+  local v
+  v=$("$CORE" -v 2>/dev/null | head -1)
+  printf '%s' "$(printf '%s' "$v" | grep -o 'v[0-9][0-9.]*' | head -1)"
+}
+
+ver_gt() { # ver_gt A B：A 比 B 新（按版本序比较）
+  [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ] || return 1
+  [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V 2>/dev/null | tail -1)" = "$1" ]
+}
+
+gh_api_tag_quick() { # 自检用短超时探测：直连 10s，最多再试 2 个镜像
+  local base u out n=0
+  for base in "" $FC_GH_MIRRORS; do
+    n=$((n + 1)); [ "$n" -gt 3 ] && break
+    u="${base}https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
+    out=$(curl -fsSL -m 10 --connect-timeout 6 -H "User-Agent: fnclash" "$u" 2>/dev/null \
+          | grep -o '"tag_name":[[:space:]]*"[^"]*"' | head -1 | cut -d'"' -f4)
+    [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
+  done
+  return 1
+}
+
+core_bootstrap() { # 能连通且有新版 → 在线安装；否则离线（保留内置内核）
+  local cur tag mode reason note
+  mkdir -p "$STATE_DIR" || return 0
+  cur=$(core_tag)
+  say "== $(date '+%F %T') core bootstrap 内置=${cur:-unknown}"
+  mode=offline
+  if ! command -v curl >/dev/null 2>&1; then
+    reason="缺少 curl"
+  elif ! tag=$(gh_api_tag_quick); then
+    reason="GitHub 不可达"
+  elif [ -z "$cur" ]; then
+    reason="内置内核版本未知"
+  elif ! ver_gt "$tag" "$cur"; then
+    reason="已是最新"
+  elif core_update "$tag"; then
+    mode=online
+    reason="在线下载并校验通过"
+  else
+    reason="在线下载或校验失败"
+  fi
+  case "$mode" in
+    online) note="首装自检：已在线更新到 ${tag}" ;;
+    *)      note="首装自检：${reason}，使用内置内核 ${cur:-}" ;;
+  esac
+  {
+    printf 'MODE\t%s\n' "$mode"
+    printf 'CUR\t%s\n' "${cur:-unknown}"
+    printf 'NEW\t%s\n' "${tag:-}"
+    printf 'REASON\t%s\n' "$reason"
+    printf 'NOTE\t%s\n' "$note"
+    printf 'AT\t%s\n' "$(date '+%F %T')"
+  } > "$STATE_DIR/core.bootstrap.tmp" && mv -f "$STATE_DIR/core.bootstrap.tmp" "$STATE_DIR/core.bootstrap"
+  say "$note"
+  snapshot
+  return 0
+}
+
+core_bootstrap_bg() { # 后台跑自检，安装/升级流程不等它
+  local f="$APP_DIR/bin/fnclash"
+  [ -x "$f" ] || return 0
+  mkdir -p "$STATE_DIR"
+  say "内核自检已在后台启动（日志 $STATE_DIR/core-bootstrap.log）"
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$f" core bootstrap </dev/null >>"$STATE_DIR/core-bootstrap.log" 2>&1 &
+  else
+    nohup "$f" core bootstrap </dev/null >>"$STATE_DIR/core-bootstrap.log" 2>&1 &
+  fi
+  return 0
+}
+# --- 订阅源槽：内核只认一份，多机场由应用层管 --------------------------------
+# 设计: 内核的 proxy-providers 是 type: file，只读 /var/lib/fnclash/sub.yaml。
+#       多订阅的复杂度全在本脚本：每槽独立缓存 subs/<i>.yaml + 自己的选点记忆，
+#       页面单选「当前源」，选定后把那一份复制成 sub.yaml 再重载内核。
+#       好处: 校验不过就不换、旧缓存不被污染；本地 yaml 文件也能直接占一个槽；
+#             节点名不带 provider 前缀，选点记忆与地域自动组照旧可用。
+SUBS_DIR="$STATE_DIR/subs"
+
+sub_note() { # sub_note <说明>：兼容旧调用，记在当前生效槽上
+  local i="${FC_SUB_ACTIVE:-0}"
+  if slot_ok "$i"; then slot_state_set "$i" "$1"; else
+    mkdir -p "$STATE_DIR" 2>/dev/null
+    { printf 'NOTE\t%s\n' "$1"; printf 'AT\t%s\n' "$(date '+%F %T')"; } > "$STATE_DIR/sub.state.tmp" 2>/dev/null \
+      && mv -f "$STATE_DIR/sub.state.tmp" "$STATE_DIR/sub.state"
+  fi
+}
+
+_sub_awk() { # 统计 proxies: 段的节点数与协议分布 → "总数 ss trojan 其它"
+  awk '
+    { sub(/\r$/, "") }   # 外部 yaml 常是 CRLF：行尾 \r 会让 ^xxx$ 这类锚定匹配全部失效
+    function flush() {
+      if (b == "") return
+      nm = ""
+      if (match(b, /name:[ \t]*"?[^,"]*/)) nm = substr(b, RSTART, RLENGTH)
+      if (nm ~ /Traffic:|Expire:/) { b = ""; return }
+      if (match(b, /type:[ \t]*[A-Za-z0-9_-]+/)) {
+        tt = substr(b, RSTART, RLENGTH); sub(/type:[ \t]*/, "", tt)
+        total++
+        if (tt == "ss") ss++; else if (tt == "trojan") tr++; else other++
+      }
+      b = ""
+    }
+    /^proxies:[ \t]*$/ { inp = 1; b = ""; next }
+    /^[A-Za-z0-9_-]+:/ { if (inp) flush(); inp = 0; next }
+    inp && /^[ \t]*-[ \t]/ { flush(); b = $0; next }
+    { if (inp) b = b "\n" $0 }
+    END { flush(); printf "%d %d %d %d\n", total + 0, ss + 0, tr + 0, other + 0 }
+  ' "$1" 2>/dev/null
+}
+
+sub_proto_note() { # sub_proto_note [文件]：节点协议分布；默认看当前生效的 sub.yaml
+  local f="${1:-$STATE_DIR/sub.yaml}" ss tr total other
+  [ -s "$f" ] || { printf '尚未拉取'; return 0; }
+  # 兼容两种写法：流式（- {name: …, type: x, …}）与块式（type: x 独占一行）
+  # 按条目边界统计，只扫 proxies: 段，跳过机场塞的流量/到期伪节点
+  set -- $(_sub_awk "$f")
+  total=${1:-0}; ss=${2:-0}; tr=${3:-0}; other=${4:-0}
+  if [ "$total" -le 0 ]; then printf '尚未拉取'; return 0; fi
+  other=$((total - ss - tr)); [ "$other" -ge 0 ] || other=0
+  if [ "$tr" -gt 0 ] && [ "$ss" -eq 0 ]; then printf '%s 个节点 · 全部 Trojan' "$total"
+  elif [ "$ss" -gt 0 ] && [ "$tr" -eq 0 ]; then printf '%s 个节点 · 全部 SS' "$total"
+  elif [ "$ss" -gt 0 ] && [ "$tr" -gt 0 ]; then printf '%s 个节点 · SS %s / Trojan %s' "$total" "$ss" "$tr"
+  else printf '%s 个节点 · 其它协议 %s' "$total" "$other"; fi
+}
+
+sub_node_count() { # sub_node_count <文件> → 节点条数
+  local f="${1:-$STATE_DIR/sub.yaml}"
+  [ -s "$f" ] || { printf '0'; return 0; }
+  _sub_awk "$f" | awk '{print $1 + 0}'
+}
+
+slot_ok() { # slot_ok <槽号>：是否在 1..FC_SUB_N 之内
+  local i="${1:-}"
+  case "$i" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$i" -ge 1 ] && [ "$i" -le "${FC_SUB_N:-4}" ]
+}
+
+slot_get() { # slot_get <槽号> NAME|URL：槽号与字段名先做白名单，避免 eval 拼接出意外
+  case "${1:-}" in ''|*[!0-9]*) return 0 ;; esac
+  case "${2:-}" in NAME|URL|KIND) ;; *) return 0 ;; esac
+  eval "printf '%s' \"\${FC_SUB_${1}_${2}-}\""
+}
+
+slot_set() { # slot_set <槽号> NAME|URL <值>：写盘并同步内存，紧接着的 slot_get 就能读到新值
+  case "${2:-}" in NAME|URL|KIND) ;; *) return 1 ;; esac
+  case "${1:-}" in ''|*[!0-9]*) return 1 ;; esac
+  local k="FC_SUB_${1}_${2}"
+  conf_set "$k" "${3:-}"
+  printf -v "$k" '%s' "${3:-}"   # 内存同步：printf -v 按变量名赋值，值里有空格也不会被拆开
+}
+
+slot_file() { printf '%s/%s.yaml' "$SUBS_DIR" "${1:-0}"; }
+slot_sel()  { printf '%s/%s.sel'  "$SUBS_DIR" "${1:-0}"; }
+
+slot_label() { # 页面/日志里显示该槽的名字：没填别名、或名字是纯数字，就用「槽 N」
+  local n
+  n=$(slot_get "${1:-0}" NAME)
+  case "$n" in ''|*[!0-9]*) : ;; *) n="" ;; esac
+  printf '%s' "${n:-槽 $1}"
+}
+
+slot_kind() { # slot_kind <槽号>：sub 订阅地址 / file 本机 yaml / yaml 导入的整份配置
+  local i="${1:-0}" k
+  k=$(slot_get "$i" KIND)
+  case "$k" in sub|file|yaml) printf '%s' "$k"; return 0 ;; esac
+  case "$(slot_get "$i" URL)" in
+    '')         printf '' ;;
+    /*|file://*) printf 'file' ;;
+    *)          printf 'sub' ;;
+  esac
+}
+
+slot_full() { # slot_full <槽号>：本机/导入的 yaml 自带 proxy-groups 或 rules → 整份生效
+  local f
+  slot_ok "${1:-0}" || return 1
+  case "$(slot_kind "${1:-0}")" in yaml|file) ;; *) return 1 ;; esac
+  f=$(slot_file "${1:-0}")
+  [ -s "$f" ] || return 1
+  grep -qE '^(proxy-groups|rules):' "$f" 2>/dev/null
+}
+
+
+slot_state_get() { # slot_state_get <槽号> <键>
+  awk -F'\t' -v k="${2:-}" '$1==k{print $2; exit}' "$SUBS_DIR/${1:-0}.state" 2>/dev/null
+}
+
+slot_state_set() { # slot_state_set <槽号> <说明> [节点数] [成功时间戳]
+  local i="${1:-0}" note="${2:-}" nodes="${3:-}" ep="${4:-}"
+  [ -n "$ep" ] || ep=$(date +%s)
+  mkdir -p "$SUBS_DIR" 2>/dev/null
+  {
+    printf 'NOTE\t%s\n' "$note"
+    printf 'AT\t%s\n' "$(date '+%F %T')"
+    printf 'EP\t%s\n' "$ep"
+    printf 'NODES\t%s\n' "$nodes"
+    printf 'LTRY\t%s\n' "$(date +%s)"
+  } > "$SUBS_DIR/$i.state.tmp" 2>/dev/null && mv -f "$SUBS_DIR/$i.state.tmp" "$SUBS_DIR/$i.state" 2>/dev/null
+  chmod 600 "$SUBS_DIR/$i.state" 2>/dev/null
+  return 0
+}
+
+sub_check_file() { # sub_check_file <文件>：合格返回 0；不合格把原因打到 stdout（不判安装失败）
+  local f="${1:-}" bytes total
+  [ -f "$f" ] || { printf '内容为空'; return 1; }
+  bytes=$(wc -c < "$f" 2>/dev/null); case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
+  [ "$bytes" -ge 64 ] || { printf '内容太短（%s 字节）' "$bytes"; return 1; }
+  grep -q '^proxies:' "$f" 2>/dev/null || { printf '不是 Clash / mihomo yaml（没有 proxies 段）'; return 1; }
+  total=$(sub_node_count "$f")
+  [ "${total:-0}" -ge 1 ] || { printf '解析不到节点'; return 1; }
+  return 0
+}
+
+subs_migrate() { # 旧版只有一条 FC_SUB_URL：迁成 1 号槽（幂等，可重复跑）
+  local n="${FC_SUB_N:-0}"
+  case "$n" in ''|*[!0-9]*) n=0 ;; esac
+  if [ "$n" -lt 1 ]; then conf_set FC_SUB_N 4; FC_SUB_N=4; fi
+  [ -n "$(slot_get 1 URL)" ] && return 0
+  [ -n "${FC_SUB_URL:-}" ] || return 0
+  mkdir -p "$SUBS_DIR" 2>/dev/null
+  slot_set 1 NAME "原订阅"
+  slot_set 1 URL "$FC_SUB_URL"
+  conf_set FC_SUB_ACTIVE 1; FC_SUB_ACTIVE=1
+  if [ ! -s "$(slot_file 1)" ] && [ -s "$STATE_DIR/sub.yaml" ]; then
+    cp -f "$STATE_DIR/sub.yaml" "$(slot_file 1)" 2>/dev/null
+    chmod 600 "$(slot_file 1)" 2>/dev/null
+  fi
+  if [ ! -f "$SUBS_DIR/1.state" ] && [ -f "$STATE_DIR/sub.state" ]; then
+    cp -f "$STATE_DIR/sub.state" "$SUBS_DIR/1.state" 2>/dev/null
+  fi
+  say "订阅: 原来的单订阅地址已迁到 1 号槽"
+  return 0
+}
+
+sub_apply_active() { # sub_apply_active <槽号>：把该槽缓存交给内核（复制成 sub.yaml → 写配置 → 重载）
+  local i="${1:-0}" src
+  src=$(slot_file "$i")
+  [ -s "$src" ] || { err "该槽还没有可用的缓存，先点「更新」"; return 1; }
+  cp -f "$src" "$STATE_DIR/sub.yaml.tmp" 2>/dev/null && mv -f "$STATE_DIR/sub.yaml.tmp" "$STATE_DIR/sub.yaml" 2>/dev/null \
+    || { err "写入 sub.yaml 失败"; return 1; }
+  chmod 600 "$STATE_DIR/sub.yaml" 2>/dev/null
+  conf_set FC_SUB_URL "$(slot_get "$i" URL)"
+  FC_SUB_URL=$(slot_get "$i" URL)
+  write_config && reload_core
+  return 0
+}
+
+sub_fetch() { # sub_fetch <槽号>：拉取/读取该槽并校验；合格才替换缓存，不合格保留旧缓存
+  local i="${1:-0}" url tmp code bytes reason nodes src
+  slot_ok "$i" || { err "槽号不合法: $i"; return 1; }
+  url=$(slot_get "$i" URL)
+  if [ -z "$url" ]; then
+    err "该槽还没有填地址"
+    slot_state_set "$i" "未设置地址" "$(slot_state_get "$i" NODES)"
+    snapshot
+    return 1
+  fi
+  mkdir -p "$SUBS_DIR" 2>/dev/null
+  chmod 700 "$SUBS_DIR" 2>/dev/null
+  tmp="$SUBS_DIR/$i.yaml.new"
+  rm -f "$tmp" 2>/dev/null
+  case "$url" in
+    file://*|/*)
+      # 本地 yaml 槽：只读盘、不联网，适合放自己整理好的节点文件
+      src="${url#file://}"
+      if ! cp -f "$src" "$tmp" 2>/dev/null; then
+        rm -f "$tmp" 2>/dev/null
+        err "读不到本地文件: $src"
+        slot_state_set "$i" "更新失败：读不到本地文件 $src" "$(slot_state_get "$i" NODES)"
+        snapshot
+        return 1
+      fi
+      ;;
+    *)
+      code=$(curl -sSL -m 60 -H 'User-Agent: clash' -o "$tmp" -w '%{http_code}' "$url" 2>/dev/null); code=${code:-000}
+      bytes=0; [ -f "$tmp" ] && bytes=$(wc -c < "$tmp" 2>/dev/null); case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
+      if [ "$code" != "200" ]; then
+        rm -f "$tmp" 2>/dev/null
+        case "$code" in
+          000) reason="连不上订阅地址（超时或解析失败）" ;;
+          4*)  reason="HTTP ${code}，地址已失效或没有有效节点，请到机场重新复制" ;;
+          5*)  reason="HTTP ${code}，机场服务端返回错误，稍后重试" ;;
+          *)   reason="HTTP ${code}，返回内容异常（${bytes} 字节）" ;;
+        esac
+        err "拉取失败：$reason"
+        slot_state_set "$i" "更新失败：$reason" "$(slot_state_get "$i" NODES)"
+        snapshot
+        return 1
+      fi
+      ;;
+  esac
+  # 订阅服务器与外部 yaml 常给 Windows 换行：先归一成 LF，否则按行匹配的校验与统计对不上
+  if grep -q $'\r' "$tmp" 2>/dev/null; then
+    tr -d '\r' < "$tmp" > "$tmp.lf" 2>/dev/null && mv -f "$tmp.lf" "$tmp"
+  fi
+  if ! reason=$(sub_check_file "$tmp"); then
+    rm -f "$tmp" 2>/dev/null
+    err "内容校验不通过：$reason（原缓存保持不变）"
+    slot_state_set "$i" "更新失败：$reason" "$(slot_state_get "$i" NODES)"
+    snapshot
+    return 1
+  fi
+  chmod 600 "$tmp" 2>/dev/null
+  mv -f "$tmp" "$(slot_file "$i")" 2>/dev/null || { err "写入缓存失败: $(slot_file "$i")"; return 1; }
+  nodes=$(sub_node_count "$(slot_file "$i")")
+  reason="已更新（$(sub_proto_note "$(slot_file "$i")")）"
+  if [ "$FC_CFG_MODE" = "yaml" ] && [ -f "$STATE_DIR/custom.yaml" ] && [ "${FC_SUB_ACTIVE:-0}" = "$i" ]; then
+    # 自定义 yaml 模式下生效配置取自 custom.yaml，订阅只是备用：不说清楚用户会以为订阅没生效
+    reason="$reason；当前是自定义 yaml 模式，生效配置仍取 custom.yaml——要用订阅请点「恢复按订阅生成」"
+  fi
+  slot_state_set "$i" "$reason" "$nodes"
+  if [ "${FC_SUB_ACTIVE:-0}" = "$i" ]; then
+    sub_apply_active "$i" || return 1
+  fi
+  snapshot
+  say "槽 $i 已更新（$nodes 个节点）"
+  return 0
+}
+
+sub_activate() { # sub_activate <槽号>：切换当前生效源（切走前存本槽选点，切回后恢复该槽自己的选点）
+  local i="${1:-0}" cur
+  slot_ok "$i" || { err "槽号不合法: $i"; return 1; }
+  [ -n "$(slot_get "$i" URL)" ] || { err "该槽还没有填地址"; return 1; }
+  if [ ! -s "$(slot_file "$i")" ]; then
+    say "该槽还没有缓存，先拉取一次"
+    sub_fetch "$i" || return 1
+  fi
+  cur="${FC_SUB_ACTIVE:-0}"
+  if [ "$cur" != "$i" ] && slot_ok "$cur"; then
+    sel_bak "$(slot_sel "$cur")"
+    sel_bak
+  fi
+  sub_apply_active "$i" || return 1
+  conf_set FC_SUB_ACTIVE "$i"; FC_SUB_ACTIVE="$i"
+  sleep 1
+  if [ -s "$(slot_sel "$i")" ]; then sel_restore "$(slot_sel "$i")"; fi
+  sel_bak "$(slot_sel "$i")"
+  snapshot
+  say "当前源已切换到：$(slot_label "$i")"
+  return 0
+}
+
+sub_save() { # sub_save <槽号> <名称> <地址>：地址为空＝清空该槽；否则校验通过后落槽并立即生效
+  local i="${1:-0}" name="${2:-}" url="${3:-}" kind _n
+  slot_ok "$i" || { err "槽号不合法: $i"; return 1; }
+  name=$(printf '%s' "$name" | tr -d '\r\n\t' | cut -c1-24)
+  url=$(printf '%s' "$url" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+  case "$url" in
+    '') ;;
+    http://*|https://*) kind=sub ;;
+    file://*|/*)        kind=file ;;
+    *) err "地址要以 http:// https:// file:// 或 / 开头；整份 yaml 请用「导入」"; return 1 ;;
+  esac
+  slot_set "$i" NAME "$name"
+  if [ -z "$url" ]; then
+    slot_set "$i" URL ""
+    slot_set "$i" KIND ""
+    rm -f "$(slot_file "$i")" "$SUBS_DIR/$i.state" 2>/dev/null
+    if [ "${FC_SUB_ACTIVE:-0}" = "$i" ]; then
+      conf_set FC_SUB_ACTIVE 0; FC_SUB_ACTIVE=0
+      conf_set FC_SUB_URL ""; FC_SUB_URL=""
+      # 交给内核的那一份也一起撤掉：留着旧内容会让「最近订阅更新」显示一个已经没有的源
+      rm -f "$STATE_DIR/sub.yaml" 2>/dev/null
+      write_config && reload_core
+    fi
+    snapshot
+    say "槽 $i 已清空"
+    return 0
+  fi
+  # 「应用」双语义：地址没变且这一槽已有缓存时，只切过来用，不重新拉取；
+  # 想刷新节点走运行状态里的「立即更新订阅」，避免每次切槽都等一次网络
+  if [ "$url" = "$(slot_get "$i" URL)" ] && [ -s "$(slot_file "$i")" ]; then
+    if [ "${FC_SUB_ACTIVE:-0}" = "$i" ]; then
+      slot_set "$i" KIND "$kind"
+      snapshot
+      say "槽 $i 已是当前源，地址未变，无需切换"
+      return 0
+    fi
+    slot_set "$i" KIND "$kind"
+    sub_activate "$i" || { snapshot; return 1; }
+    snapshot
+    say "已切换到槽 $i（地址未变，未重新拉取）"
+    return 0
+  fi
+  slot_set "$i" URL "$url"
+  slot_set "$i" KIND "$kind"
+  if ! sub_fetch "$i"; then
+    # 源当下连不上（机场挂了 / 网络不通），但这一槽还有上次的缓存：照样允许切过来用它，
+    # 否则用户会被「只能停在好槽」困住 —— 状态行会同时写清本次更新失败
+    if [ -s "$(slot_file "$i")" ]; then
+      _n=$(sub_node_count "$(slot_file "$i")")
+      slot_state_set "$i" "$(slot_state_get "$i" NOTE)（已用上次缓存的 ${_n:-0} 个节点生效）" "${_n:-0}"
+      sub_activate "$i" || { snapshot; return 1; }
+      snapshot
+      say "槽 $i 已用上次缓存生效（本次更新失败）"
+      return 0
+    fi
+    snapshot
+    return 1
+  fi
+  # 页面只有一个「应用」：保存即生效，不再需要单独的「设为当前」
+  sub_activate "$i" || { snapshot; return 1; }
+  snapshot
+  say "槽 $i 已保存并生效"
+  return 0
+}
+conf_sanitize() { # 旧版本页面把 HTML 实体里的 & 替换成了占位符，存进订阅地址：升级时纠正
+  local f
+  for f in "$CONF" "$STATE_DIR/settings.bak"; do
+    [ -f "$f" ] || continue
+    grep -q '{{SUBS_ROWS}}' "$f" 2>/dev/null || continue
+    sed -i -e 's/{{SUBS_ROWS}}amp;/\&/g' -e 's/{{SUBS_ROWS}}/\&/g' "$f" 2>/dev/null
+  done
+  return 0
+}
+
+subs_strip_cr() { # 存量 yaml（导入的整份配置、本机文件缓存、旧 custom.yaml）统一成 LF
+  local f
+  for f in "$SUBS_DIR"/*.yaml "$STATE_DIR/custom.yaml" "$STATE_DIR/sub.yaml"; do
+    [ -f "$f" ] || continue
+    grep -q $'\r' "$f" 2>/dev/null || continue
+    tr -d '\r' < "$f" > "$f.lf" 2>/dev/null && mv -f "$f.lf" "$f" 2>/dev/null
+  done
+  return 0
+}
+
+subs_migrate_cfgmode() { # 旧「导入配置文件」模式（custom.yaml）合并进订阅源槽：搬到空槽并设为当前源
+  [ "${FC_CFG_MODE:-auto}" = "yaml" ] || return 0
+  [ -s "$STATE_DIR/custom.yaml" ] || return 0
+  local i=1 n="${FC_SUB_N:-4}" tgt=""
+  while [ "$i" -le "$n" ]; do
+    if [ -z "$(slot_get "$i" URL)" ] && [ ! -s "$(slot_file "$i")" ]; then tgt="$i"; break; fi
+    i=$((i + 1))
+  done
+  [ -n "$tgt" ] || tgt=1
+  mkdir -p "$SUBS_DIR" 2>/dev/null; chmod 700 "$SUBS_DIR" 2>/dev/null
+  cp -f "$STATE_DIR/custom.yaml" "$(slot_file "$tgt")" 2>/dev/null || return 1
+  chmod 600 "$(slot_file "$tgt")" 2>/dev/null
+  slot_set "$tgt" NAME "自定义配置"
+  slot_set "$tgt" URL "file://$(slot_file "$tgt")"
+  slot_set "$tgt" KIND yaml
+  slot_state_set "$tgt" "从旧的自定义配置迁入（$(sub_proto_note "$(slot_file "$tgt")")）" "$(sub_node_count "$(slot_file "$tgt")")"
+  conf_set FC_SUB_ACTIVE "$tgt"; FC_SUB_ACTIVE="$tgt"
+  conf_set FC_SUB_URL "$(slot_get "$tgt" URL)"; FC_SUB_URL=$(slot_get "$tgt" URL)
+  conf_set FC_CFG_MODE auto; FC_CFG_MODE=auto
+  cp -f "$(slot_file "$tgt")" "$STATE_DIR/sub.yaml" 2>/dev/null
+  chmod 600 "$STATE_DIR/sub.yaml" 2>/dev/null
+  say "配置: 旧的自定义 yaml 已迁到 $tgt 号槽（原文仍保留在 custom.yaml）"
+  return 0
+}
+
+sub_import_yaml() { # sub_import_yaml <槽号> <名称> <yaml 文件>：内核校验通过才落槽，并立即生效
+  local i="${1:-0}" name="${2:-}" src="${3:-}" cand="$STATE_DIR/cfg.candidate" size tmsg tline
+  slot_ok "$i" || { err "槽号不合法: $i"; return 1; }
+  [ -f "$src" ] || { err "导入内容已过期，请刷新后重试"; return 1; }
+  # 粘贴/选文件常见 CRLF：先归一成 LF，统计、拼装、导出都按 LF 来
+  if grep -q $'\r' "$src" 2>/dev/null; then
+    tr -d '\r' < "$src" > "$src.lf" 2>/dev/null && mv -f "$src.lf" "$src"
+  fi
+  size=$(wc -c < "$src" 2>/dev/null); case "$size" in ''|*'[!0-9]'*) size=0 ;; esac
+  if [ "$size" -lt 16 ]; then
+    err "内容太短（$size 字节），不是有效 yaml"
+    slot_state_set "$i" "导入失败：内容太短" "$(slot_state_get "$i" NODES)"
+    snapshot
+    return 1
+  fi
+  if [ "$size" -gt 1048576 ]; then
+    err "超过 1 MB，请精简后再导入"
+    slot_state_set "$i" "导入失败：超过 1 MB" "$(slot_state_get "$i" NODES)"
+    snapshot
+    return 1
+  fi
+  mkdir -p "$SUBS_DIR" 2>/dev/null; chmod 700 "$SUBS_DIR" 2>/dev/null
+  compose_cfg "$src" "$cand" || { err "拼装配置失败"; slot_state_set "$i" "导入失败：拼装失败" "$(slot_state_get "$i" NODES)"; snapshot; return 1; }
+  if ! tmsg=$(cfg_test_file "$cand" 2>&1); then
+    rm -f "$cand"
+    tline=$(printf '%s\n' "$tmsg" | grep -E 'level=error' | tail -1)
+    [ -n "$tline" ] || tline=$(printf '%s\n' "$tmsg" | grep -v '^$' | tail -1)
+    tmsg=$(printf '%s' "$tline" | sed -e 's/^\[t\] //' -e 's/.*msg="//' -e 's/"$//' -e 's/[[:space:]]\+/ /g' | cut -c1-90)
+    err "内核校验不通过，未生效（原内容保持不变）"
+    slot_state_set "$i" "导入失败：内核校验不通过${tmsg:+（$tmsg）}" "$(slot_state_get "$i" NODES)"
+    snapshot
+    return 1
+  fi
+  rm -f "$cand"
+  cp -f "$src" "$SUBS_DIR/$i.yaml.new" 2>/dev/null && mv -f "$SUBS_DIR/$i.yaml.new" "$(slot_file "$i")" 2>/dev/null \
+    || { err "写入该槽失败"; rm -f "$SUBS_DIR/$i.yaml.new" 2>/dev/null; return 1; }
+  chmod 600 "$(slot_file "$i")" 2>/dev/null
+  name=$(printf '%s' "$name" | tr -d '\r\n\t' | cut -c1-24)
+  [ -n "$name" ] || name="导入的配置"
+  slot_set "$i" NAME "$name"
+  slot_set "$i" URL "file://$(slot_file "$i")"
+  slot_set "$i" KIND yaml
+  slot_state_set "$i" "已导入 yaml（${size} 字节，$(sub_proto_note "$(slot_file "$i")")）" "$(sub_node_count "$(slot_file "$i")")"
+  sub_activate "$i" || { snapshot; return 1; }
+  snapshot
+  say "槽 $i 已导入并生效"
+  return 0
+}
+
+sub_auto_check() { # 到自动更新间隔就刷当前生效槽；失败退避 5 分钟，不每 30 秒重试
+  local i iv now ep lt
+  i="${FC_SUB_ACTIVE:-0}"
+  slot_ok "$i" || return 0
+  [ -n "$(slot_get "$i" URL)" ] || return 0
+  # 本机 / 导入的 yaml 不联网，只有订阅地址需要到期刷新
+  [ "$(slot_kind "$i")" = "sub" ] || return 0
+  iv="${FC_SUB_INTERVAL:-0}"
+  case "$iv" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$iv" -gt 0 ] || return 0
+  now=$(date +%s)
+  ep=$(slot_state_get "$i" EP); case "$ep" in ''|*[!0-9]*) ep=0 ;; esac
+  lt=$(slot_state_get "$i" LTRY); case "$lt" in ''|*[!0-9]*) lt=0 ;; esac
+  [ $((now - ep)) -lt "$iv" ] && return 0
+  [ $((now - lt)) -lt 300 ] && return 0
+  say "订阅已到更新间隔（$(slot_label "$i")），自动更新"
+  sub_fetch "$i" >/dev/null 2>&1
+  return 0
+}
+
+subs_snapshot() { # 订阅源列表快照：给页面渲染每一槽（槽号 / 是否当前 / 别名 / 地址 / 节点数 / 时间 / 说明）
+  local i n="${FC_SUB_N:-4}" act="${FC_SUB_ACTIVE:-0}" node at note flag
+  case "$n" in ''|*[!0-9]*) n=4 ;; esac
+  mkdir -p "$STATE_DIR" 2>/dev/null
+  {
+    i=1
+    while [ "$i" -le "$n" ]; do
+      flag=0; [ "$act" = "$i" ] && flag=1
+      node=$(slot_state_get "$i" NODES); case "$node" in ''|*[!0-9]*) node=$(sub_node_count "$(slot_file "$i")") ;; esac
+      at=$(slot_state_get "$i" AT)
+      note=$(slot_state_get "$i" NOTE)
+      # 空字段一律写 "-" 占位：页面用 IFS=$'\t' read 读这张表，而制表符属于 IFS 的空白类，
+      # 连续两个空字段会被折叠，后面的列整体左移——空槽就会把节点数、时间读成名称和地址，
+      # 界面上冒出一个莫名其妙的「0」。
+      nm=$(slot_label "$i"); [ -n "$nm" ] || nm="-"
+      url=$(slot_get "$i" URL); [ -n "$url" ] || url="-"
+      [ -n "$at" ] || at="-"
+      [ -n "$note" ] || note="-"
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$i" "$flag" "$nm" "$url" "$node" "$at" "$note" "$(slot_kind "$i")"
+      i=$((i + 1))
+    done
+  } > "$STATE_DIR/subs.tsv.tmp" 2>/dev/null && mv -f "$STATE_DIR/subs.tsv.tmp" "$STATE_DIR/subs.tsv" 2>/dev/null
+  return 0
+}
+
+sub_update() { # 兼容旧入口：更新当前生效槽
+  local i="${FC_SUB_ACTIVE:-0}"
+  if ! slot_ok "$i"; then
+    err "尚未设置订阅源"
+    snapshot
+    return 1
+  fi
+  sub_fetch "$i"
+}
+
+# --- 动作队列（CGI 写请求，这里以 root 执行）----------------------------------
+action_drain() {
+  local q="$STATE_DIR/action/q" f verb a1 a2 a3 ysrc wsrc done_d
+  [ -d "$q" ] || return 0
+  done_d="$STATE_DIR/action/done"
+  mkdir -p "$done_d"
+  for f in "$q"/*.req; do
+    [ -f "$f" ] || continue
+    verb=$(sed -n '1p' "$f" | tr -d '\r')
+    a1=$(sed -n '2p' "$f" | tr -d '\r')
+    a2=$(sed -n '3p' "$f" | tr -d '\r')
+    a3=$(sed -n '4p' "$f" | tr -d '\r')
+    case "$verb" in
+      start)    do_start >/dev/null 2>&1 ;;
+      stop)     do_stop >/dev/null 2>&1 ;;
+      restart)  do_restart >/dev/null 2>&1 ;;
+      subsave)  sub_save "$a1" "$a2" "$a3" ;;
+      subact)   sub_activate "$a1" ;;
+      subupd)   sub_fetch "${a1:-${FC_SUB_ACTIVE:-0}}" ;;
+      subclear) sub_save "$a1" "" "" ;;
+      subyaml)  # 导入整份 yaml：a3 是队列目录里的正文文件名
+        case "$a3" in
+          ''|*/*|*..*) err "导入失败：文件名不合法" ;;
+          *)  ysrc="$q/$a3"
+              if [ -f "$ysrc" ]; then sub_import_yaml "$a1" "$a2" "$ysrc"; else err "导入失败：内容已过期"; fi
+              rm -f "$ysrc" ;;
+        esac ;;
+      sub)      sub_save 1 "$(slot_get 1 NAME)" "$a1" ;;   # 旧参数入口：写进 1 号槽
+      port)     case "$a1" in ''|*[!0-9]*) : ;; *) conf_set FC_MIXED_PORT "$a1"; FC_MIXED_PORT="$a1"; write_config && reload_core ;; esac ;;
+      apiport)  case "$a1" in ''|*[!0-9]*) : ;; *) conf_set FC_API_PORT "$a1"; FC_API_PORT="$a1"; write_config; systemctl restart "$SVC" >/dev/null 2>&1 ;; esac ;;
+      tun)      # 必须走 do_restart：先撤兜底再起主实例，否则服务停止时兜底占着端口、主实例起不来
+                case "$a1" in on|off) conf_set FC_TUN "$a1"; FC_TUN="$a1"; write_config; do_restart >/dev/null 2>&1 ;; esac ;;
+      lan)      case "$a1" in on|off) conf_set FC_ALLOW_LAN "$a1"; FC_ALLOW_LAN="$a1"; write_config && reload_core ;; esac ;;
+      landirect) case "$a1" in on|off) conf_set FC_LAN_DIRECT "$a1"; FC_LAN_DIRECT="$a1"; write_config && reload_core ;; esac ;;
+      dns)      case "$a1" in on|off) conf_set FC_DNS_LAN "$a1"; FC_DNS_LAN="$a1"; write_config && reload_core ;; esac ;;
+      adblock)  case "$a1" in on|off) conf_set FC_ADBLOCK "$a1"; FC_ADBLOCK="$a1"; write_config && reload_core ;; esac ;;
+      adwl)     # 白名单正文由 CGI 落到队列目录，a1 是同目录下的纯文件名
+        case "$a1" in
+          ''|*/*|*..*) err "白名单：文件名不合法" ;;
+          *)  wsrc="$q/$a1"
+              if [ -f "$wsrc" ]; then adwl_set_from_file "$wsrc"; else err "白名单：内容已过期"; fi
+              rm -f "$wsrc" ;;
+        esac ;;
+      fallback) case "$a1" in
+                  on|off) conf_set FC_FALLBACK "$a1"; FC_FALLBACK="$a1"
+                          if systemctl is-active --quiet "$SVC" 2>/dev/null; then :
+                          elif [ "$a1" = "on" ]; then fallback_on
+                          else fallback_off; fi ;;
+                esac ;;
+      subupdate) sub_update ;;
+      coreupdate) core_update "${a1:-latest}" ;;
+      cfgyaml)  # CGI 已把 yaml 落到队列目录，这里只认同目录下的纯文件名
+        case "$a1" in
+          ''|*/*|*..*) cfg_note "$FC_CFG_MODE" "导入失败：文件名不合法" ;;
+          *)  cfg_src="$STATE_DIR/action/q/$a1"
+              if [ -f "$cfg_src" ]; then cfg_apply_yaml "$cfg_src"; else cfg_note "$FC_CFG_MODE" "导入失败：上传内容已过期"; fi
+              rm -f "$cfg_src" ;;
+        esac ;;
+      cfggen)   cfg_clear ;;
+      refresh)  : ;;   # 页面发现快照缺键时的补刷请求：本批结束统一 snapshot，无需单独处理
+      *) : ;;
+    esac
+    mv -f "$f" "$done_d/$(basename "$f").$(date +%s)" 2>/dev/null
+  done
+  settle_dns   # 重载后 53 可能还差几百毫秒，先等它绑上，快照才不会写成「未生效」
+  snapshot
+  return 0
+}
+
+# --- 入口 ---------------------------------------------------------------------
+case "${1:-}" in
+  __install)
+    shift
+    do_install
+    exit $?
+    ;;
+  uninstall)
+    shift
+    do_uninstall "${1:-}"
+    exit $?
+    ;;
+  start)   do_start;  exit $? ;;
+  stop)    do_stop;   exit $? ;;
+  restart) do_restart; exit $? ;;
+  status)
+    if [ -f "$STATE_DIR/enabled" ] && systemctl is-active --quiet "$SVC"; then exit 0; fi
+    exit 3
+    ;;
+  apply)   write_config && reload_core && snapshot && say "配置已应用"; exit 0 ;;
+  snapshot) snapshot; exit 0 ;;
+  "action-drain") action_drain; exit 0 ;;
+  __watchdog) do_watchdog; exit 0 ;;
+  watchdog)   do_watchdog; exit 0 ;;
+  sub)
+    case "${2:-}" in
+      list)
+        i=1
+        while [ "$i" -le "${FC_SUB_N:-4}" ]; do
+          printf '%s\t%s\t%s\t%s\n' "$i" "$([ "${FC_SUB_ACTIVE:-0}" = "$i" ] && printf '当前' || printf '    ')" "$(slot_label "$i")" "$(slot_get "$i" URL)"
+          i=$((i + 1))
+        done
+        exit 0 ;;
+      update) sub_fetch "${3:-${FC_SUB_ACTIVE:-0}}"; exit $? ;;
+      use)    sub_activate "${3:-}"; exit $? ;;
+      set)    sub_save 1 "$(slot_get 1 NAME)" "${3:-}"; exit $? ;;
+      clear)
+        i=1
+        while [ "$i" -le "${FC_SUB_N:-4}" ]; do sub_save "$i" "" "" >/dev/null 2>&1; i=$((i + 1)); done
+        snapshot; say "订阅已清除"; exit 0 ;;
+      *) say "用法: fnclash sub list | update [槽号] | use <槽号> | set <url> | clear"; exit 1 ;;
+    esac
+    ;;
+  port)  conf_set FC_MIXED_PORT "$2"; write_config && reload_core && snapshot; exit 0 ;;
+  cfg)
+    case "${2:-}" in
+      set)   cfg_apply_yaml "${3:-}"; exit $? ;;
+      clear) cfg_clear; exit $? ;;
+      show)  [ -f "$STATE_DIR/config.yaml" ] && cat "$STATE_DIR/config.yaml"; exit 0 ;;
+      test)  cfg_test_file "${3:-$STATE_DIR/config.yaml}"; exit $? ;;
+      *)     say "用法: fnclash cfg set <yaml 文件> | clear | show | test [文件]"; exit 1 ;;
+    esac
+    ;;
+  tun)   case "${2:-}" in on|off) conf_set FC_TUN "$2"; FC_TUN="$2"; write_config; do_restart; snapshot; exit 0 ;;
+         *) say "用法: fnclash tun on|off"; exit 1 ;; esac ;;
+  landirect)
+    case "${2:-}" in
+      on|off) conf_set FC_LAN_DIRECT "$2"; FC_LAN_DIRECT="$2"; write_config && reload_core; snapshot
+              say "局域网直连: $(lan_direct_state)"; exit 0 ;;
+      *) say "用法: fnclash landirect on|off"; exit 1 ;;
+    esac ;;
+  fallback)
+    case "${2:-}" in
+      on|off) conf_set FC_FALLBACK "$2"; FC_FALLBACK="$2"
+              if ! systemctl is-active --quiet "$SVC" 2>/dev/null; then
+                if [ "$2" = "on" ]; then fallback_on; else fallback_off; fi
+              fi
+              snapshot; say "停止兜底: $(fallback_state)"; exit 0 ;;
+      *) say "用法: fnclash fallback on|off"; exit 1 ;;
+    esac ;;
+  dns)
+    case "${2:-}" in
+      on|off) conf_set FC_DNS_LAN "$2"; FC_DNS_LAN="$2"; write_config && reload_core; snapshot
+              say "局域网 DNS: $(dns_state_note)"; exit 0 ;;
+      adblock)
+        case "${3:-}" in
+          on|off) conf_set FC_ADBLOCK "$3"; FC_ADBLOCK="$3"; write_config && reload_core; snapshot
+                  say "广告拦截: ${3}（$(adwl_state_note)）"; exit 0 ;;
+          *) say "用法: fnclash dns adblock on|off"; exit 1 ;;
+        esac ;;
+      adwl)
+        case "${3:-}" in
+          list)   adwl_domains; exit 0 ;;
+          add)    [ -n "${4:-}" ] || { say "用法: fnclash dns adwl add <域名>"; exit 1; }
+                  mkdir -p "$STATE_DIR" 2>/dev/null
+                  adwl_begin
+                  printf '%s\n' "$4" >> "$ADWL_FILE" 2>/dev/null
+                  if [ "$(adwl_count)" -gt "$FC_ADWL_MAX" ]; then
+                    [ -f "$ADWL_FILE.prev" ] && mv -f "$ADWL_FILE.prev" "$ADWL_FILE"
+                    err "白名单已达上限 ${FC_ADWL_MAX} 条"; exit 1
+                  fi
+                  adwl_finish; say "白名单: $(adwl_state_note)"; exit 0 ;;
+          del)    adwl_begin; adwl_del_one "${4:-}"; adwl_finish
+                  say "白名单: $(adwl_state_note)"; exit 0 ;;
+          clear)  adwl_begin; rm -f "$ADWL_FILE" 2>/dev/null; adwl_finish
+                  say "白名单: $(adwl_state_note)"; exit 0 ;;
+          set|file)
+                  [ -n "${4:-}" ] || { say "用法: fnclash dns adwl set <文件>"; exit 1; }
+                  adwl_set_from_file "$4" && say "白名单: $(adwl_state_note)"; exit $? ;;
+          *) say "用法: fnclash dns adwl list | add <域名> | del <域名> | clear | set <文件>"; exit 1 ;;
+        esac ;;
+      *) say "用法: fnclash dns on|off | fnclash dns adblock on|off | fnclash dns adwl list|add|del|clear|set"; exit 1 ;;
+    esac ;;
+  core)
+    case "${2:-}" in
+      update)  core_update "${3:-latest}"; exit $? ;;
+      install) core_install_file "${3:-}"; exit $? ;;
+      bootstrap) core_bootstrap; exit $? ;;
+      mirrors) printf '%s\n' "${FC_GH_MIRRORS:-（未配置镜像，只走直连 GitHub）}"; exit 0 ;;
+      info)    [ -x "$CORE" ] && "$CORE" -v; printf 'arch=%s\n' "$(arch_name)"; exit 0 ;;
+      *)       say "用法: fnclash core update [vX.Y.Z|latest] | install <本地内核文件> | bootstrap | mirrors | info"; exit 1 ;;
+    esac
+    ;;
+  "")
+    say "fnclash: start|stop|restart|status|apply|snapshot|sub(list|update|use|set|clear)|port|tun|landirect|dns|cfg(set|clear|show|test)|core(update|install|bootstrap|mirrors|info)|watchdog|uninstall"
+    exit 1
+    ;;
+  *)
+    err "未知命令: $1"
+    exit 1
+    ;;
+esac

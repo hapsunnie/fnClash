@@ -107,6 +107,8 @@ FBON=$(val FBON); [ -n "${FBON:-}" ] || FBON=on
 LANDON=$(val LANDON); [ -n "${LANDON:-}" ] || LANDON=on
 DNSON=$(val DNSON); [ -n "${DNSON:-}" ] || DNSON=off
 ADON=$(val ADON); [ -n "${ADON:-}" ] || ADON=on
+ALLOWHTTP=$(val ALLOWHTTP); [ -n "${ALLOWHTTP:-}" ] || ALLOWHTTP="仅 https（明文 http 被拒绝）"
+HTTPON=$(val HTTPON); [ -n "${HTTPON:-}" ] || HTTPON=off
 CFGMODE=$(val CFGMODE); [ -n "${CFGMODE:-}" ] || CFGMODE=auto
 CFGNOTE=$(val CFGNOTE)
 SUBNOTE=$(val SUBNOTE)
@@ -186,7 +188,7 @@ ui_refresh_if_stale() {
   # 只在快照「缺键」或「两分钟没更新」时补刷一次：页面每 4 秒轮询一次，
   # 若按秒级阈值判过期，就会每两轮触发一次 root 动作，纯属空转（实测每 8 秒一次）
   miss=0
-  for _k in RUN MIXED TUN TUNSTATE TUNON FBON LANDON DNSON ADON FALLBACK \
+  for _k in RUN MIXED TUN TUNSTATE TUNON FBON LANDON DNSON ADON HTTPON ALLOWHTTP FALLBACK \
             DNSLAN ADBLOCK LANDIRECT LANIP BYPASS IPV6; do
     [ -n "${UI[$_k]+x}" ] || { miss=1; break; }
   done
@@ -217,12 +219,13 @@ if [ "$want_json" = 1 ]; then
   jset j_coreupd "$COREUPD";  jset j_cfgmode "$CFGMODE"
   jset j_tunstate "${TUNSTATE:-}"; jset j_fallback "$FALLBACK"
   jset j_dns "$DNSLAN";       jset j_adblock "$ADBLOCK"
+  jset j_allowhttp "$ALLOWHTTP"
   jset j_subupd "$SUBUPD";    jset j_landirect "$LANDIRECT"
   jset j_cfgnote "${CFGNOTE:-}"; jset j_subnote "${SUBNOTE:-}"
   jset j_subproto "$SUBPROTO"
   printf 'Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n\r\n'
-  printf '{"run":%s,"core":"%s","boot":"%s","coreupd":"%s","cfgmode":"%s","mixed":"%s","api":"%s","tun":"%s","tunstate":"%s","fallback":"%s","dns":"%s","adblock":"%s","sub":"%s","subupd":"%s","landirect":"%s","tunon":"%s","fbon":"%s","landon":"%s","dnson":"%s","adon":"%s","cfgnote":"%s","subnote":"%s","subproto":"%s"}\n' \
-    "$RUN" "$j_core" "$j_boot" "$j_coreupd" "$j_cfgmode" "$MIXED" "$API" "$TUN" "$j_tunstate" "$j_fallback" "$j_dns" "$j_adblock" "$SUB" "$j_subupd" "$j_landirect" "$TUNON" "$FBON" "$LANDON" "$DNSON" "$ADON" "$j_cfgnote" "$j_subnote" "$j_subproto"
+  printf '{"run":%s,"core":"%s","boot":"%s","coreupd":"%s","cfgmode":"%s","mixed":"%s","api":"%s","tun":"%s","tunstate":"%s","fallback":"%s","dns":"%s","adblock":"%s","sub":"%s","subupd":"%s","landirect":"%s","tunon":"%s","fbon":"%s","landon":"%s","dnson":"%s","adon":"%s","cfgnote":"%s","subnote":"%s","subproto":"%s","allowhttp":"%s","httpon":"%s"}\n' \
+    "$RUN" "$j_core" "$j_boot" "$j_coreupd" "$j_cfgmode" "$MIXED" "$API" "$TUN" "$j_tunstate" "$j_fallback" "$j_dns" "$j_adblock" "$SUB" "$j_subupd" "$j_landirect" "$TUNON" "$FBON" "$LANDON" "$DNSON" "$ADON" "$j_cfgnote" "$j_subnote" "$j_subproto" "$j_allowhttp" "$HTTPON"
   exit 0
 fi
 
@@ -278,6 +281,149 @@ for pair in "${QP[@]}"; do
   esac
 done
 MSGCODE=""
+# --- 面板同源通道 -------------------------------------------------------------
+# 面板在独立端口上：飞牛远程访问只为应用入口建隧道，面板端口不在隧道里；https 入口下
+# 页面又嵌不进 http 面板（混合内容）。所以把面板挂到应用入口自己的同源路径下：
+#   <本 CGI>/panel/          面板静态页
+#   <本 CGI>/panel/api/...   内核接口（同源，浏览器自带登录态，不用另填地址和密钥）
+# 全部走应用自己的入口，不改系统任何配置；局域网直连面板端口那条路照旧可用。
+panel_head() { # panel_head <content-type> [status-code status-text]
+  printf 'Content-Type: %s\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n' "${1:-application/octet-stream}"
+  [ -n "${2:-}" ] && printf 'Status: %s %s\r\n' "$2" "${3:-}"
+  printf '\r\n'
+}
+panel_ctype() {
+  case "${1##*.}" in
+    html|htm) printf 'text/html; charset=utf-8' ;;
+    js|mjs)   printf 'application/javascript; charset=utf-8' ;;
+    css)      printf 'text/css; charset=utf-8' ;;
+    json|map) printf 'application/json; charset=utf-8' ;;
+    svg)      printf 'image/svg+xml' ;;
+    png)      printf 'image/png' ;;
+    jpg|jpeg) printf 'image/jpeg' ;;
+    gif)      printf 'image/gif' ;;
+    ico)      printf 'image/x-icon' ;;
+    webp)     printf 'image/webp' ;;
+    woff)     printf 'font/woff' ;;
+    woff2)    printf 'font/woff2' ;;
+    ttf)      printf 'font/ttf' ;;
+    txt)      printf 'text/plain; charset=utf-8' ;;
+    wasm)     printf 'application/wasm' ;;
+    *)        printf 'application/octet-stream' ;;
+  esac
+}
+panel_static() { # panel_static <相对路径>
+  local rel="${1:-}" fp
+  case "$rel" in ''|'.'|'./') rel=index.html ;; esac
+  case "$rel" in */) rel="${rel}index.html" ;; esac
+  case "/$rel/" in */../*) panel_head 'text/plain; charset=utf-8' 403 Forbidden; printf 'forbidden\n'; return 0 ;; esac
+  case "$rel" in /*|*:) panel_head 'text/plain; charset=utf-8' 403 Forbidden; printf 'forbidden\n'; return 0 ;; esac
+  fp="$STATE_DIR/ui/$rel"
+  if [ ! -f "$fp" ]; then
+    panel_head 'text/plain; charset=utf-8' 404 'Not Found'
+    printf 'not found\n'
+    return 0
+  fi
+  panel_head "$(panel_ctype "$rel")"
+  cat "$fp" 2>/dev/null
+  return 0
+}
+panel_api() { # panel_api <内核接口路径，可带查询串>
+  local sub="${1:-}" url hdr body code ctype method
+  method="${REQUEST_METHOD:-GET}"
+  url="http://127.0.0.1:${API:-9090}/${sub}"
+  hdr=$(mktemp 2>/dev/null) || hdr="/tmp/.fcpanel.$RANDOM"
+  body=$(mktemp 2>/dev/null) || body="/tmp/.fcpanelb.$RANDOM"
+  # 密钥在服务端直接带上：浏览器不必再管面板地址与密码；请求体（改配置那类）从标准输入透传
+  case "$method" in
+    POST|PUT|PATCH|DELETE)
+      code=$(curl -s -o "$body" -D "$hdr" -w '%{http_code}' -X "$method" \
+             -H "Authorization: Bearer ${SECRET:-}" \
+             ${CONTENT_TYPE:+-H "Content-Type: $CONTENT_TYPE"} \
+             --max-time 60 --data-binary @- "$url" 2>/dev/null) ;;
+    *)
+      code=$(curl -s -o "$body" -D "$hdr" -w '%{http_code}' -X "$method" \
+             -H "Authorization: Bearer ${SECRET:-}" --max-time 30 "$url" 2>/dev/null) ;;
+  esac
+  [ -n "${code:-}" ] || code=502
+  ctype=$(grep -i '^content-type:' "$hdr" 2>/dev/null | tail -1 | cut -d: -f2- | tr -d '\r' | sed 's/^ *//')
+  [ -n "$ctype" ] || ctype='application/json; charset=utf-8'
+  case "$code" in
+    200) panel_head "$ctype" ;;
+    401) panel_head "$ctype" 401 Unauthorized ;;
+    403) panel_head "$ctype" 403 Forbidden ;;
+    404) panel_head "$ctype" 404 'Not Found' ;;
+    405) panel_head "$ctype" 405 'Method Not Allowed' ;;
+    502|503|000) panel_head 'text/plain; charset=utf-8' 502 'Bad Gateway'; printf '内核接口不可达（内核是否在运行？）\n' ;;
+    *)   panel_head "$ctype" "$code" '' ;;
+  esac
+  [ -s "$body" ] && cat "$body" 2>/dev/null
+  rm -f "$hdr" "$body" 2>/dev/null
+  return 0
+}
+
+panel_frame() { # 面板入口文档：注入 <base>，让面板里所有相对路径落到同源 /panel/ 下
+  local f="$STATE_DIR/ui/index.html" b
+  b="${URL_PREFIX}/panel/"
+  if [ ! -f "$f" ]; then
+    panel_head 'text/plain; charset=utf-8' 404 'Not Found'
+    printf 'not found\n'
+    return 0
+  fi
+  panel_head 'text/html; charset=utf-8'
+  sed "s#<head>#<head><base href=\"$b\">#" "$f" 2>/dev/null || cat "$f"
+}
+
+# 飞牛网关把整条请求路径放在 PATH_INFO 里（SCRIPT_NAME 是应用安装路径，不是 URL），
+# 所以按 PATH_INFO 里 index.cgi 之后那段判断是不是面板请求。
+REQ_URI="${REQUEST_URI:-}"
+uri_path="${PATH_INFO:-${REQ_URI%%\?*}}"
+[ -n "${uri_path:-}" ] || uri_path="$REQ_URI"
+# 入口 URL 前缀（.../cgi/ThirdParty/<app>/index.cgi），重定向时要用 URL 形态
+URL_PREFIX="${uri_path%%/index.cgi*}"
+[ -n "${URL_PREFIX:-}" ] || URL_PREFIX="/cgi/ThirdParty/fnclash"
+URL_PREFIX="$URL_PREFIX/index.cgi"
+tail=""
+case "$REQ_URI" in *\?*) qs="${REQ_URI#*\?}" ;; *) qs="" ;; esac
+case "$uri_path" in
+  */index.cgi) tail="" ;;
+  */index.cgi/*) tail="${uri_path#*index.cgi/}" ;;
+  *) tail="__none__" ;;
+esac
+case "$tail" in
+  '')
+    # 面板入口文档只能挂在这条路径上：网关对"文档请求"要求路径末段是 index.cgi
+    case "$qs" in
+      *panel=1*) panel_frame ; exit 0 ;;
+    esac ;;
+  panel|panel/*)
+    sub="${tail#panel}"
+    query=""
+    case "$REQ_URI" in *\?*) query="${REQ_URI#*\?}" ;; esac
+    case "$sub" in
+      '') # 没带尾斜杠：面板里的相对资源会解析错，先正过来
+          printf 'Status: 301 Moved Permanently\r\nLocation: %s/panel/\r\nContent-Type: text/html; charset=utf-8\r\n\r\n' "$URL_PREFIX" ;;
+      *)
+        sub="${sub#/}"
+        case "$sub" in
+          ''|'./') panel_static index.html ;;
+          api|api/*)
+            apisub="${sub#api}"; apisub="${apisub#/}"
+            case "$query" in '') ;; *) apisub="$apisub?$query" ;; esac
+            # 面板的实时流走 WebSocket，CGI 这条通道承载不了长连接：直接告知不支持，让它快速降级
+            if [ -n "${HTTP_UPGRADE:-}" ]; then
+              panel_head 'text/plain; charset=utf-8' 501 'Not Implemented'
+              printf 'websocket not supported on this path\n'
+            else
+              panel_api "$apisub"
+            fi ;;
+          *) panel_static "$sub" ;;
+        esac ;;
+    esac
+    exit 0
+    ;;
+esac
+
 if [ "${REQUEST_METHOD:-GET}" = "POST" ]; then
   len="${CONTENT_LENGTH:-0}"
   case "$len" in ''|*[!0-9]*) len=0 ;; esac
@@ -317,7 +463,8 @@ if [ "${REQUEST_METHOD:-GET}" = "POST" ]; then
       subact|subupd|subclear)
                 case "$r_a1" in ''|*[!0-9]*) okverb=0 ;; *) okverb=1 ;; esac ;;
       port|apiport) case "$r_a1" in ''|*[!0-9]*) okverb=0 ;; *) [ "$r_a1" -ge 1 ] && [ "$r_a1" -le 65535 ] && okverb=1 || okverb=0 ;; esac ;;
-      tun|lan|landirect|fallback|dns|adblock) case "$r_a1" in on|off) okverb=1 ;; *) okverb=0 ;; esac ;;
+      tun|lan|landirect|fallback|dns|adblock|allowhttp) case "$r_a1" in on|off) okverb=1 ;; *) okverb=0 ;; esac ;;
+      adwl)     okverb=1 ;;   # 广告白名单：正文走 cfg 字段，落队列目录后交给 root 侧
       coreupdate) okverb=1 ;;
       subyaml)  case "$r_a1" in ''|*[!0-9]*) okverb=0 ;;
                   *) case "$r_cfg" in ''|$'\n'*|$'\r'*) okverb=0 ;; *) okverb=1 ;; esac ;;
@@ -325,7 +472,21 @@ if [ "${REQUEST_METHOD:-GET}" = "POST" ]; then
       *) okverb=0 ;;
     esac
     if [ "$okverb" = "1" ]; then
-      if [ "$r_verb" = "subyaml" ]; then
+      if [ "$r_verb" = "adwl" ]; then
+        # 白名单正文不在参数行里挤：先落成队列目录里的 .txt，再把文件名交给 root 侧
+        wbase="$(date +%s)-$$-${RANDOM}.txt"
+        if printf '%s\n' "$r_cfg" > "$ADIR/q/$wbase" 2>/dev/null; then
+          f="$ADIR/q/$(date +%s)-$$-${RANDOM}.req"
+          if { printf '%s\n%s\n%s\n%s\n' "adwl" "$wbase" "" ""; } > "$f" 2>/dev/null; then
+            MSGCODE=1
+          else
+            rm -f "$ADIR/q/$wbase"
+            MSGCODE=5
+          fi
+        else
+          MSGCODE=4
+        fi
+      elif [ "$r_verb" = "subyaml" ]; then
         # yaml 正文不由参数行承载：先落成队列目录里的 .yaml，再把文件名交给 root 侧
         ybase="$(date +%s)-$$-${RANDOM}.yaml"
         if printf '%s\n' "$r_cfg" > "$ADIR/q/$ybase" 2>/dev/null; then
@@ -355,7 +516,7 @@ if [ "${REQUEST_METHOD:-GET}" = "POST" ]; then
         # 导入整份 yaml 要走内核 -t 校验（几百 KB 配置在 ARM 上要一两秒），给到 12 秒；
         # 其它动作都是改开关/切槽，4 秒足够
         k=0; lim=40
-        [ "$r_verb" = "subyaml" ] && lim=120
+        case "$r_verb" in subyaml|adwl) lim=120 ;; esac
         while [ -f "$f" ] && [ "$k" -lt "$lim" ]; do sleep 0.1 2>/dev/null || sleep 1; k=$((k + 1)); done
       fi
     else
@@ -373,7 +534,7 @@ render() {
   local v_runc="" v_core v_mixed v_api v_secret v_dns v_ad v_lan v_cfgmode v_fb v_tun
   local v_tunsw v_fbsw v_landsw v_dnssw v_adsw v_subst v_subrows v_suburl
   local v_corenote v_coreupd v_cfgnote v_subupd v_subnote v_subproto v_subnotestyle
-  local v_lanip v_bypass v_v6addr
+  local v_lanip v_bypass v_v6addr v_adwl
   # 取值一律「写进变量」，不再 $(h ...) / $(sw_html ...)：ARM 上每次 fork 都是毫秒级，
   # 页面里几十个字段加起来就是好几秒白屏。
   if [ "$RUN" = "1" ]; then runword="运行中"; v_runc=ok; else runword="未运行"; fi
@@ -405,6 +566,7 @@ render() {
   sw_set v_landsw landirect "$LANDON"
   sw_set v_dnssw  dns      "$DNSON"
   sw_set v_adsw   adblock  "$ADON"
+  sw_set v_httpw  allowhttp "${HTTPON:-off}"
   if [ -n "${SUB:-}" ]; then esc v_subst "$SUB"; else v_subst="未设置"; fi
   v_subrows=$(sub_rows)
   esc v_suburl "$SUB"
@@ -415,6 +577,12 @@ render() {
   esc v_subnote "${SUBNOTE:-}"
   esc v_subproto "$SUBPROTO"
   if [ -n "${SUBNOTE:-}" ]; then v_subnotestyle=""; else v_subnotestyle="display:none"; fi
+  # 白名单原文原样回填文本框：保留用户自己的注释与排版，不做归一化
+  v_adwl=""
+  if [ -r "$STATE_DIR/adwl.txt" ]; then
+    esc v_adwl "$(head -c 32768 "$STATE_DIR/adwl.txt" 2>/dev/null)"
+  fi
+  esc v_allowhttp "${ALLOWHTTP:-}"
   esc v_lanip "${LANIP:-}"
   esc v_bypass "${BYPASS:-}"
   esc v_v6addr "${IPV6:-}"
@@ -433,6 +601,7 @@ render() {
     setp "$line" "{{SECRET}}" "$v_secret"; line=$sp
     setp "$line" "{{DNSLAN}}" "$v_dns"; line=$sp
     setp "$line" "{{ADBLOCK}}" "$v_ad"; line=$sp
+    setp "$line" "{{ADWL}}" "$v_adwl"; line=$sp
     setp "$line" "{{LANDIRECT}}" "$v_lan"; line=$sp
     setp "$line" "{{CFGMODE}}" "$v_cfgmode"; line=$sp
     setp "$line" "{{FALLBACK}}" "$v_fb"; line=$sp
@@ -442,6 +611,8 @@ render() {
     setp "$line" "{{LAND_SW}}" "$v_landsw"; line=$sp
     setp "$line" "{{DNS_SW}}" "$v_dnssw"; line=$sp
     setp "$line" "{{AD_SW}}" "$v_adsw"; line=$sp
+    setp "$line" "{{HTTP_SW}}" "$v_httpw"; line=$sp
+    setp "$line" "{{ALLOWHTTP}}" "$v_allowhttp"; line=$sp
     setp "$line" "{{SUBSTATE}}" "$v_subst"; line=$sp
     setp "$line" "{{SUBURL}}" "$v_suburl"; line=$sp
     setp "$line" "{{CORE_NOTE}}" "$v_corenote"; line=$sp

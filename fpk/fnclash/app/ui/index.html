@@ -62,6 +62,7 @@
   form button[type=submit]{min-width:150px;white-space:nowrap}
   .btns{display:flex;gap:8px;flex-wrap:wrap}
   .hint{font-size:12.5px;color:var(--sub);margin:8px 0 0;overflow-wrap:anywhere}
+  .lnk{cursor:pointer;text-decoration:underline;text-underline-offset:2px;color:var(--accent)}
   /* 订阅源槽：一槽一行，当前生效的那行描边高亮 */
   .srow{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px}
   .srow-on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
@@ -168,10 +169,27 @@
   </div>
 
   <div class="card">
+    <h2>广告拦截白名单</h2>
+    <form method="post" action="./">
+      <input type="hidden" name="tok" value="{{TOKEN}}">
+      <input type="hidden" name="verb" value="adwl">
+      <textarea name="cfg" rows="4" placeholder="一行一个域名，例如 example.com（它的子域一并放行）；# 开头是注释">{{ADWL}}</textarea>
+      <div class="btns" style="margin-top:10px">
+        <button type="submit">应用白名单</button>
+      </div>
+    </form>
+    <details class="hint"><summary style="cursor:pointer">说明（白名单怎么用）</summary>
+      <p class="hint">广告拦截误杀时，把域名填在这里（一行一个，含子域一起放行），点【应用白名单】立即生效，不用关总开关。放行的域名照常解析、照常按规则分流；清空后提交就是取消全部放行。</p>
+    </details>
+  </div>
+
+  <div class="card">
     <h2>订阅源</h2>
     <div class="row" style="margin-bottom:10px"><span class="k">配置来源</span><span class="v" id="cfgMode">{{CFGMODE}}</span></div>
+    <div class="row swrow"><span class="k">允许 HTTP 订阅</span><span class="v" id="httpState">{{ALLOWHTTP}}</span>{{HTTP_SW}}</div>
     {{SUBS_ROWS}}
     <details class="hint"><summary style="cursor:pointer">说明（订阅源与每槽的用法）</summary>
+      <p class="hint">订阅地址默认只接受 <span class="mono">https://</span>：证书按系统信任链校验，域名不对、过期、自签都会被拒，并且 https 被跳到明文也算失败。只在确实拿到明文 http 链接时才打开上面的 <b>允许 HTTP 订阅</b>（开关只影响拉订阅，不影响其它任何地方的校验）。</p>
       <p class="hint">每槽一行：槽号 + 名称 + 来源。地址栏改了（填新地址或删空）点 <b>应用</b> ＝ 入槽并立即生效，删空就是清空该槽；地址栏没改点 <b>应用</b> ＝ 直接切到这个槽、不重新拉取。刷新节点用上面运行状态里的「更新订阅」。地址栏填 <span class="mono">http(s)://</span> 订阅地址（只取节点，规则仍由本应用生成）。整份 yaml 走每槽右侧的 <b>导入</b>：粘贴全文或选文件，内核校验通过才落进该槽，并占住该槽；<b>导出</b> 下载该槽当前的 yaml。切换当前源时各槽记住自己的手挑节点。</p>
     </details>
   </div>
@@ -195,14 +213,13 @@
     <div id="panelBox" style="display:none">
       <iframe id="panelFrame" class="panel" src="about:blank" referrerpolicy="no-referrer"></iframe>
     </div>
+    <p class="hint">在局域网里打开就是面板的完整功能，实时流量与连接明细都会刷新；远程访问与 https 入口走应用入口的同源通道，选节点、规则、配置照常可用，只缺实时曲线，需要时用 <span class="mono lnk" onclick="toggleRemote()">直连地址</span> 在局域网设备上打开。</p>
     <div id="panelRemote" style="display:none">
-      <p class="hint" id="rNoteHttps" style="display:none">当前页面走的是 https，而面板在另一个端口上、用的是 http。https 页面里的窗口嵌不进 http 内容（浏览器按混合内容直接丢掉），所以这里改成在新窗口打开 —— 不是密码问题。点上面的「在新窗口打开面板」即可；被拦了就复制下面的地址手动打开。</p>
-      <p class="hint" id="rNoteRemote">现在是远程访问（<span class="mono" id="rHost"></span>）。面板在另一个端口上，飞牛远程只为应用入口建隧道，这个端口不在隧道里，所以这里的窗口打不开——不是密码问题。复制下面任一直连地址，用浏览器打开即可。</p>
+      <p class="hint">直连地址是面板自己的端口，只在局域网内可达；远程访问（<span class="mono" id="rHost"></span>）走不到这个端口，请用上面的窗口打开。</p>
       <div class="row"><span class="k">局域网</span><span class="v mono" id="rLanUrl">—</span><button class="copy" type="button" onclick="cpText('rLanUrl')">复制</button></div>
-      <div class="row" id="rV6Row"><span class="k">外网 IPv6</span><span class="v mono" id="rV6Url">—</span><button class="copy" type="button" onclick="cpText('rV6Url')">复制</button></div>
-      <p class="hint">IPv6 地址随路由器前缀变化，以本页显示的为准；手机走流量也能打开，但打开前要确认这个地址不走代理。必要时把 <span class="mono">*.5ddd.com,192.168.1.*,localhost,127.0.0.1</span> 加进客户端代理例外。</p>
+      <p class="hint">在别的设备上直连面板前，记得把这个地址加进客户端代理例外（例如 <span class="mono">*.5ddd.com,192.168.1.*,localhost,127.0.0.1</span>），否则请求会被代理又绕回内核。</p>
     </div>
-    <p class="hint">面板（metacubexd）随内核一起提供，首次打开若要求填写后端地址，填 <span class="mono" id="apiHint"></span>，密码填上面的面板密码。</p>
+    <p class="hint">面板（metacubexd）随内核一起提供，后端地址与密码已预置；直连打开时后端地址填 <span class="mono" id="apiHint"></span>。</p>
   </div>
 
 </div>
@@ -211,44 +228,39 @@
   var host = location.hostname;
   var api = "{{API}}";
   var lanIp = "{{LANIP}}";
-  var v6 = "{{IPV6}}";
-  // 面板和页面不在同一个端口：飞牛远程只为「应用入口」建隧道，面板端口不在隧道里。
-  // 所以先看当前地址——私网 / 单段主机名 / .local / IPv6 字面量算直连，其余（*.5ddd.com 等）算远程。
-  function isDirect(h){
-    if (!h) return true;
-    if (h === "localhost" || h === "127.0.0.1" || h === "::1") return true;
-    if (h.charAt(0) === "[") return true;
-    if (h.indexOf(".") < 0) return true;
-    if (/\.local$/i.test(h)) return true;
-    if (/^10\./.test(h) || /^127\./.test(h) || /^192\.168\./.test(h)) return true;
-    if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
-    return false;
+  // 面板有两条路，按当前访问方式选：
+  //   ① 局域网内、页面本身是 http：直接嵌面板端口的直连地址（同协议，不撞混合内容），
+  //      实时流量、连接明细与曲线都能刷新；
+  //   ② 远程访问与 https 入口：走应用入口的同源通道 <本页 CGI 路径>/panel/，由应用侧把
+  //      面板静态页与内核接口转过去，免填地址、不撞混合内容；长连接被 CGI 挡掉，
+  //      所以默认落到代理页（选节点、看延迟、改配置都走接口，不受影响）。
+  var basePath = "/cgi/ThirdParty/fnclash/index.cgi";
+  var k = location.pathname.indexOf("/index.cgi");
+  if (k >= 0) basePath = location.pathname.slice(0, k + 10);  // "/index.cgi" 共 10 个字符，正好到入口路径结尾
+  function fcPrivateHost(h){
+    return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]"
+      || /^10\./.test(h) || /^192\.168\./.test(h)
+      || /^172\.(1[6-9]|2[0-9]|3[01])\./.test(h)
+      || /\.local$/i.test(h) || h.indexOf(".") < 0;
   }
-  var direct = isDirect(host);
-  var httpsPage = (location.protocol === "https:");
+  var fcDirect = location.protocol === "http:" && fcPrivateHost(host) && !!api && api !== "0";
+  // 面板入口文档挂在入口 CGI 上（路径末段必须是 index.cgi，网关才放行文档请求），
+  // 文档里注入 <base> 把面板的相对资源指到同源 /panel/ 下。
+  var PANEL = fcDirect
+    ? ("http://" + host + ":" + api + "/ui/")
+    : (basePath + "?panel=1#/proxies");
   var lanUrl = lanIp ? "http://" + lanIp + ":" + api + "/ui/" : "";
-  var v6Url = v6 ? "http://[" + v6 + "]:" + api + "/ui/" : "";
   document.getElementById("pHost").textContent = host;
   document.getElementById("apiHint").textContent = (lanIp || host) + ":" + api;
   var rb = document.getElementById("panelRemote");
-  var pb = document.getElementById("panelBtn");
   if (rb) {
     document.getElementById("rHost").textContent = host;
     document.getElementById("rLanUrl").textContent = lanUrl || "（未取到局域网地址）";
-    document.getElementById("rV6Url").textContent = v6Url || "（本机暂无全局 IPv6）";
-    if (!v6Url) document.getElementById("rV6Row").style.display = "none";
-    var nh = document.getElementById("rNoteHttps");
-    var nr = document.getElementById("rNoteRemote");
-    if (httpsPage) {
-      if (nh) nh.style.display = "block";
-      if (nr) nr.style.display = "none";
-      rb.style.display = "block";
-      if (pb) pb.textContent = "在新窗口打开面板";
-    } else if (!direct) {
-      rb.style.display = "block";
-      if (pb) pb.textContent = "收起说明";
-    }
   }
+  window.toggleRemote = function(){
+    if (!rb) return;
+    rb.style.display = (rb.style.display === "block") ? "none" : "block";
+  };
   window.cpText = function(id){
     var e = document.getElementById(id);
     var t = e ? (e.textContent || "").trim() : "";
@@ -258,24 +270,9 @@
     var box = document.getElementById("panelBox");
     var f = document.getElementById("panelFrame");
     var b = document.getElementById("panelBtn");
-    // https 页面里嵌 http 面板属于混合内容，webview 会直接丢掉这个窗口。
-    // 所以 https 一律开新窗口：新窗口是顶层导航，不受混合内容限制。
-    // 必须在点击手势里同步 open，放到 await / 定时之后再开会被当弹窗拦掉。
-    if (httpsPage) {
-      var u = lanIp ? ("http://" + lanIp + ":" + api + "/ui/") : "";
-      if (u) window.open(u, "_blank");
-      if (rb) rb.style.display = "block";
-      if (b) b.textContent = "在新窗口打开面板";
-      return;
-    }
-    if (!direct) {
-      var openBox = !!(rb && rb.style.display === "block");
-      if (rb) rb.style.display = openBox ? "none" : "block";
-      if (b) b.textContent = openBox ? "打开面板" : "收起说明";
-      return;
-    }
-    if (box.style.display === "none" || !f.src || f.src === "about:blank") {
-      f.src = "http://" + host + ":" + api + "/ui/";
+    var blank = (!f.getAttribute("src") || f.getAttribute("src") === "about:blank");
+    if (box.style.display === "none" || blank) {
+      f.src = PANEL;
       box.style.display = "block";
       if (b) b.textContent = "关闭面板";
     } else {
@@ -416,6 +413,7 @@
       if (s.fallback) document.getElementById("fbState").textContent = s.fallback;
       if (s.dns) document.getElementById("dnsState").textContent = s.dns;
       if (s.adblock) document.getElementById("adState").textContent = s.adblock;
+      if (s.allowhttp) document.getElementById("httpState").textContent = s.allowhttp;
       if (s.landirect) document.getElementById("lanState").textContent = s.landirect;
       // 开关跟着真实状态回正：别的窗口改过，这里的左右位置不会显示反
       if (s.tunstate) document.getElementById("tunState").textContent = s.tunstate;
@@ -424,6 +422,7 @@
       if (s.landon) syncSw("landirect", String(s.landon) === "on");
       if (s.dnson) syncSw("dns", String(s.dnson) === "on");
       if (s.adon) syncSw("adblock", String(s.adon) === "on");
+      if (s.httpon) syncSw("allowhttp", String(s.httpon) === "on");
       // 配置来源随轮询回写：整份生效 / 按订阅生成 / 未设置源
       var cm = document.getElementById("cfgMode");
       if (cm && s.cfgmode) {
