@@ -1,0 +1,34 @@
+{
+  "schema_version": "moo",
+  "source_info": {
+    "name": "fnClash",
+    "author": "hapsunnie",
+    "homepage": "https://github.com/hapsunnie/fnClash",
+    "description": "fnClash —— 在飞牛 fnOS 上跑 Clash(Mihomo) 代理内核的应用。",
+    "updated_at": "2026-12-30T04:15:28+08:00"
+  },
+  "apps": {
+    "fnclash": {
+      "display_name": "Clash 代理",
+      "version": "1.0.20",
+      "app_type": "fpk",
+      "platform": ["all"],
+      "install_type": "root",
+      "categories": ["网络工具"],
+      "desc": "在 NAS 上跑 Clash（Mihomo）代理内核，替代 Docker 部署方式。内置官方内核与 metacubexd 面板，装完即用、首装不依赖外网；能连通 GitHub 时自动换用更新的内核。面板里管节点、规则、连接与日志，局域网设备把代理指向 NAS 的代理端口即可；支持导入完整 Clash yaml、TUN 接管、订阅定时更新与内核手动更新。停止服务时自动把代理端口切成直连兜底；也可当局域网 DNS 用：DoH 上游干净解析 + 广告域名拒解析，误杀可按域名加白名单放行。",
+      "changelog": "新增「广告拦截白名单」：按域名放行（含子域，最多 200 条），点应用立即生效、升级重装保留；订阅拉取默认只走 https，明文 http 订阅需显式打开开关；失败原因按协议被拒 / 证书校验失败 / 连不上分列，https 被重定向降级同样拦下。",
+      "download_url": "https://github.com/hapsunnie/fnClash/releases/download/v1.0.20/fnclash-1.0.20-all.fpk",
+      "sha256": "0ccb90f53e3c2cc90f5cb582bdc5d12f9764293c108131c7dc48c848ad3dab9d",
+      "size": 54.0,
+      "size_bytes": 56625503,
+      "icon_url": "fpk/fnclash/ICON_256.PNG",
+      "readme_url": "README.md",
+      "author": "hapsunnie",
+      "author_url": "https://github.com/hapsunnie",
+      "distributor": "hapsunnie",
+      "homepage": "https://github.com/hapsunnie/fnClash",
+      "bug_report_url": "https://github.com/hapsunnie/fnClash/issues",
+      "updated_at": "2026-12-30T04:15:28+08:00"
+    }
+  }
+}
